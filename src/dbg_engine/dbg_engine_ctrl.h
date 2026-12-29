@@ -20,11 +20,35 @@ struct D_UnwindStepResult
   D_UnwindFlags flags;
 };
 
+typedef struct D_MachOCompactArm64FrameRegSlot D_MachOCompactArm64FrameRegSlot;
+struct D_MachOCompactArm64FrameRegSlot
+{
+  ARM64_RegCode reg_code;
+  S32 cfa_off;
+  U32 byte_size;
+};
+
+typedef struct D_ARM64StackInst D_ARM64StackInst;
+struct D_ARM64StackInst
+{
+  B32 adjust;
+  B32 pair;
+  B32 load;
+  B32 vector;
+  U32 dst;
+  U32 base;
+  U32 reg[2];
+  U32 mode;
+  S64 offset;
+};
+
 typedef struct D_UnwindFrame D_UnwindFrame;
 struct D_UnwindFrame
 {
   void *regs;
+  U8 *reg_valid;
   U64 cfa;
+  U64 lookup_vaddr; // Source/unwind lookup address; the register PC stays raw.
 };
 
 typedef struct D_UnwindFrameNode D_UnwindFrameNode;
@@ -58,7 +82,9 @@ struct D_CallStackFrame
   U64 unwind_count;
   U64 inline_depth;
   void *regs;
+  U8 *reg_valid;
   U64 cfa;
+  U64 lookup_vaddr;
 };
 
 typedef struct D_CallStack D_CallStack;
@@ -68,6 +94,8 @@ struct D_CallStack
   U64 frames_count;
   D_CallStackFrame **concrete_frames;
   U64 concrete_frames_count;
+  D_UnwindFlags unwind_flags;
+  U64 unwind_frame_count;
 };
 
 ////////////////////////////////
@@ -162,12 +190,29 @@ struct D_ThreadRegCache
 ////////////////////////////////
 //~ rjf: Module Image Info Cache Types
 
+typedef enum D_SymbolNameKind
+{
+  D_SymbolNameKind_None,
+  D_SymbolNameKind_DebugInfo,
+  D_SymbolNameKind_SymbolTable,
+} D_SymbolNameKind;
+typedef struct D_SymbolName D_SymbolName;
+struct D_SymbolName
+{
+  String8 name;
+  U64 voff;
+  D_SymbolNameKind kind;
+};
+
 typedef struct D_ModuleInfo D_ModuleInfo;
 struct D_ModuleInfo
 {
   U64 entry_point_voff;
   UWND_Unwinder unwinder;
   void *unwind_info;
+  String8 macho_unwind_info_data;
+  U64Array macho_function_start_voffs;
+  MachO_CodeSymbolArray macho_code_symbols;
   String8 local_debug_info_path;
   String8 dbg_name;
   Guid dbg_guid;
@@ -697,9 +742,12 @@ internal void d_module_info_evict(D_Handle module);
 
 //- rjf: cache lookups
 internal D_ModuleInfo *d_info_from_module(Access *access, D_Handle module);
+internal D_SymbolName d_symbol_name_from_module_voff(Arena *arena, Access *access, D_Handle module, RDI_Parsed *rdi, U64 voff);
 internal U64 d_entry_point_voff_from_module(D_Handle module_handle);
 internal U64 d_raddbg_attached_marker_voff_from_module(D_Handle module_handle);
 internal String8 d_initial_debug_info_path_from_module(Arena *arena, D_Handle module_handle);
+internal String8 d_macho_unwind_info_data_from_module(Arena *arena, D_Handle module_handle);
+internal Rng1U64 d_macho_function_start_voff_range_from_module_voff(D_Handle module_handle, U64 voff);
 
 ////////////////////////////////
 //~ rjf: Server Cache Lookups
@@ -725,6 +773,23 @@ internal DS_Response d_server_msg(Arena *arena, SOCK_Endpoint endpoint, DS_Msg *
 ////////////////////////////////
 //~ rjf: Unwinding Functions
 
+internal String8 d_eh_frame_hdr_from_eh_frame(Arena *arena, String8 eh_frame_data, U64 eh_frame_vaddr, Arch arch, EH_PtrCtx *eh_ptr_ctx, B32 require_terminator);
+internal String8 d_eh_frame_hdr_from_elf_process(Arena *arena, D_Handle process, U64 base_vaddr, U64 eh_frame_vaddr, Arch arch, EH_PtrCtx *ptr_ctx);
+internal U64 *d_unwind_reg_from_macho_reg__macho_x64(X64_RegBlock *regs, MachO_UnwindX64Reg macho_reg);
+internal B32 d_macho_compact_unwind_x64_mode_is_supported(U32 encoding);
+internal B32 d_macho_compact_unwind_x64_frameless_stack_size_from_encoding(D_Handle process_handle, U64 module_base_vaddr, MachO_UnwindInfoLookupResult *lookup, B32 *is_stale_out, U64 endt_us, U64 *stack_size_out);
+internal B32 d_macho_compact_unwind_x64_cfa_from_encoding(D_Handle process_handle, U64 module_base_vaddr, MachO_UnwindInfoLookupResult *lookup, X64_RegBlock *regs, B32 *is_stale_out, U64 endt_us, U64 *cfa_out);
+internal D_UnwindStepResult d_unwind_step__macho_x64(D_Handle process_handle, D_Handle module_handle, U64 module_base_vaddr, U64 lookup_pc, X64_RegBlock *regs, U8 *reg_valid, U64 endt_us);
+
+internal B32 d_macho_compact_unwind_arm64_mode_is_supported(U32 encoding);
+internal U64 d_macho_compact_unwind_arm64_frame_saved_reg_slots_from_encoding(U32 encoding, D_MachOCompactArm64FrameRegSlot *slots, U64 slots_cap);
+internal B32 d_macho_compact_unwind_arm64_write_reg_slot(ARM64_RegBlock *regs, D_MachOCompactArm64FrameRegSlot *slot, U64 value);
+internal B32 d_macho_compact_unwind_arm64_cfa_from_encoding(MachO_UnwindInfoLookupResult *lookup, ARM64_RegBlock *regs, U64 *cfa_out);
+internal B32 d_unwind_arm64_cfa_from_frame_pointer(ARM64_RegBlock *regs, U64 *cfa_out);
+internal D_UnwindStepResult d_unwind_step__frame_pointer_arm64(D_Handle process_handle, ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us);
+internal D_UnwindStepResult d_unwind_step__macho_arm64(D_Handle process_handle, D_Handle module_handle, U64 module_base_vaddr, U64 lookup_pc, ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us);
+
+//- rjf: abstracted full unwind
 internal D_Unwind d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us);
 
 ////////////////////////////////
@@ -812,6 +877,7 @@ internal void d_ctrl_thread__kill_all(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__detach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 internal void d_ctrl_thread__single_step(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
+internal void d_ctrl_thread__resolve_platform_tls(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg);
 
 ////////////////////////////////
 //~ rjf: Process Memory Artifact Cache Hooks / Lookups

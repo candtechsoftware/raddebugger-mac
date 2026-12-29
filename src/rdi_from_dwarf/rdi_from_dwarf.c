@@ -710,7 +710,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
     top_level_info.voff_max = have_acceptable_vaddr_range ? acceptable_vaddr_range.max - base_vaddr : 0;
     if(!params->deterministic)
     {
-      // TODO(rjf): top_level_info.guid = ...;
+      MemoryCopy(&top_level_info.guid, &params->guid, sizeof(top_level_info.guid));
       top_level_info.producer_name = str8_lit(BUILD_TITLE_STRING_LITERAL);
     }
   }
@@ -3615,7 +3615,7 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
                 //- rjf: iterate each frame base location case, or once if there are none,
                 // and convert the location in that context
                 RDIM_LocationCase nil_framebase_loc_case = {0, {0}, {0, max_U64}};
-                for(RDIM_LocationCase *framebase_loc_n = top_parent ? top_parent->framebase_location_cases.first : &nil_framebase_loc_case;
+                for(RDIM_LocationCase *framebase_loc_n = top_parent && top_parent->framebase_location_cases.first ? top_parent->framebase_location_cases.first : &nil_framebase_loc_case;
                     framebase_loc_n != 0;
                     framebase_loc_n = framebase_loc_n->next)
                 {
@@ -4289,14 +4289,25 @@ d2r_convert(Arena *arena, D2R_ConvertParams *params)
                   
                   //- rjf: collect
                   {
-                    RDIM_Rng1U64 voff_range = {range.min - base_vaddr, range.max - base_vaddr};
+                    // ExprLoc spans all addresses. Rebasing its zero lower bound
+                    // would wrap on Mach-O images loaded above address zero.
+                    RDIM_Rng1U64 voff_range = {range.min, range.max};
+                    if(range.min >= base_vaddr && range.max >= base_vaddr)
+                    {
+                      voff_range.min -= base_vaddr;
+                      voff_range.max -= base_vaddr;
+                    }
                     if(bytecode_is_framebase_dependent)
                     {
                       voff_range.min = Max(voff_range.min, framebase_voff_range.min);
                       voff_range.max = Min(voff_range.max, framebase_voff_range.max);
                     }
-                    rdim_location_case_list_push(arena, dst_locations, loc, voff_range);
-                    dst_is_tls_dependent[0] = is_tls_dependent;
+                    if(voff_range.min < voff_range.max && dst_bytecode.first_op != 0 &&
+                       (!bytecode_is_framebase_dependent || framebase_loc.bytecode.first_op != 0))
+                    {
+                      rdim_location_case_list_push(arena, dst_locations, loc, voff_range);
+                      dst_is_tls_dependent[0] |= is_tls_dependent;
+                    }
                   }
                   
                   //- rjf: not frame-base dependent? -> break - don't do this per-framebase case

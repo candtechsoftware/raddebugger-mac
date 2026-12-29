@@ -62,6 +62,7 @@ d_string_from_event_kind(D_EventKind kind)
     case D_EventKind_ModuleDebugInfoPathChange:         { result = str8_lit("ModuleDebugInfoPathChange");}break;
     case D_EventKind_DebugString:                       { result = str8_lit("DebugString");}break;
     case D_EventKind_ThreadName:                        { result = str8_lit("ThreadName");}break;
+    case D_EventKind_PlatformTLSResolution:             { result = str8_lit("PlatformTLSResolution");}break;
     case D_EventKind_MemReserve:                        { result = str8_lit("MemReserve");}break;
     case D_EventKind_MemCommit:                         { result = str8_lit("MemCommit");}break;
     case D_EventKind_MemDecommit:                       { result = str8_lit("MemDecommit");}break;
@@ -85,6 +86,7 @@ d_string_from_msg_kind(D_MsgKind kind)
     case D_MsgKind_Detach:                    {result = str8_lit("Detach");}break;
     case D_MsgKind_Run:                       {result = str8_lit("Run");}break;
     case D_MsgKind_SingleStep:                {result = str8_lit("SingleStep");}break;
+    case D_MsgKind_ResolvePlatformTLS:        {result = str8_lit("ResolvePlatformTLS");}break;
     case D_MsgKind_SetUserEntryPoints:        {result = str8_lit("SetUserEntryPoints");}break;
     case D_MsgKind_SetModuleDebugInfoPath:    {result = str8_lit("SetModuleDebugInfoPath");}break;
   }
@@ -378,7 +380,7 @@ d_serialized_string_from_msg_list(Arena *arena, D_MsgList *msgs)
     for(D_MsgNode *msg_n = msgs->first; msg_n != 0; msg_n = msg_n->next)
     {
       D_Msg *msg = &msg_n->v;
-      
+
       // rjf: write flat parts
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->kind);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->run_flags);
@@ -390,6 +392,7 @@ d_serialized_string_from_msg_list(Arena *arena, D_MsgList *msgs)
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->env_inherit);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->debug_subprocesses);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->auto_download_debug_info);
+      str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->vaddr);
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->deploy);
       str8_serial_push_array (scratch.arena, &msgs_srlzed, &msg->exception_code_filters[0], ArrayCount(msg->exception_code_filters));
       
@@ -408,7 +411,7 @@ d_serialized_string_from_msg_list(Arena *arena, D_MsgList *msgs)
         str8_serial_push_struct(scratch.arena, &msgs_srlzed, &n->string.size);
         str8_serial_push_data(scratch.arena, &msgs_srlzed, n->string.str, n->string.size);
       }
-      
+
       // rjf: write command line string list
       str8_serial_push_struct(scratch.arena, &msgs_srlzed, &msg->cmd_line_string_list.node_count);
       for(String8Node *n = msg->cmd_line_string_list.first; n != 0; n = n->next)
@@ -496,6 +499,7 @@ d_msg_list_from_serialized_string(Arena *arena, String8 string)
       read_off += str8_deserial_read_struct(string, read_off, &msg->env_inherit);
       read_off += str8_deserial_read_struct(string, read_off, &msg->debug_subprocesses);
       read_off += str8_deserial_read_struct(string, read_off, &msg->auto_download_debug_info);
+      read_off += str8_deserial_read_struct(string, read_off, &msg->vaddr);
       read_off += str8_deserial_read_struct(string, read_off, &msg->deploy);
       read_off += str8_deserial_read_array (string, read_off, &msg->exception_code_filters[0], ArrayCount(msg->exception_code_filters));
       
@@ -645,6 +649,7 @@ d_serialized_string_from_event(Arena *arena, D_Event *event, U64 max)
     str8_serial_push_struct(scratch.arena, &srl, &event->parent);
     str8_serial_push_struct(scratch.arena, &srl, &event->arch);
     str8_serial_push_struct(scratch.arena, &srl, &event->u64_code);
+    str8_serial_push_struct(scratch.arena, &srl, &event->platform_tls_status);
     str8_serial_push_struct(scratch.arena, &srl, &event->os_id);
     str8_serial_push_struct(scratch.arena, &srl, &event->vaddr_rng);
     str8_serial_push_struct(scratch.arena, &srl, &event->rip_vaddr);
@@ -653,6 +658,7 @@ d_serialized_string_from_event(Arena *arena, D_Event *event, U64 max)
     str8_serial_push_struct(scratch.arena, &srl, &event->tls_index);
     str8_serial_push_struct(scratch.arena, &srl, &event->tls_offset);
     str8_serial_push_struct(scratch.arena, &srl, &event->timestamp);
+    str8_serial_push_struct(scratch.arena, &srl, &event->dbg_info_key);
     str8_serial_push_struct(scratch.arena, &srl, &event->exception_code);
     str8_serial_push_struct(scratch.arena, &srl, &event->rgba);
     str8_serial_push_struct(scratch.arena, &srl, &event->bp_flags);
@@ -681,6 +687,7 @@ d_event_from_serialized_string(Arena *arena, String8 string)
     read_off += str8_deserial_read_struct(string, read_off, &event.parent);
     read_off += str8_deserial_read_struct(string, read_off, &event.arch);
     read_off += str8_deserial_read_struct(string, read_off, &event.u64_code);
+    read_off += str8_deserial_read_struct(string, read_off, &event.platform_tls_status);
     read_off += str8_deserial_read_struct(string, read_off, &event.os_id);
     read_off += str8_deserial_read_struct(string, read_off, &event.vaddr_rng);
     read_off += str8_deserial_read_struct(string, read_off, &event.rip_vaddr);
@@ -689,6 +696,7 @@ d_event_from_serialized_string(Arena *arena, String8 string)
     read_off += str8_deserial_read_struct(string, read_off, &event.tls_index);
     read_off += str8_deserial_read_struct(string, read_off, &event.tls_offset);
     read_off += str8_deserial_read_struct(string, read_off, &event.timestamp);
+    read_off += str8_deserial_read_struct(string, read_off, &event.dbg_info_key);
     read_off += str8_deserial_read_struct(string, read_off, &event.exception_code);
     read_off += str8_deserial_read_struct(string, read_off, &event.rgba);
     read_off += str8_deserial_read_struct(string, read_off, &event.bp_flags);
@@ -868,10 +876,11 @@ d_module_from_process_vaddr(D_Entity *process, U64 vaddr)
       child != &d_entity_nil;
       child = child->next)
   {
-    if(child->kind == D_EntityKind_Module && contains_1u64(child->vaddr_range, vaddr))
+    if(child->kind == D_EntityKind_Module &&
+       contains_1u64(child->vaddr_range, vaddr) &&
+       (result == &d_entity_nil || result->vaddr_range.min < child->vaddr_range.min))
     {
       result = child;
-      break;
     }
   }
   return result;
@@ -888,7 +897,11 @@ d_dbgi_key_from_module(D_Entity *module)
 internal DI_Key
 d_dbgi_key_from_debug_info_path(D_Entity *dbg_path)
 {
-  DI_Key dbgi_key = di_key_from_path_timestamp(dbg_path->string, dbg_path->timestamp);
+  DI_Key dbgi_key = dbg_path->dbg_info_key;
+  if(di_key_match(dbgi_key, di_key_zero()))
+  {
+    dbgi_key = di_key_from_path_timestamp(dbg_path->string, dbg_path->timestamp);
+  }
   return dbgi_key;
 }
 
@@ -1065,7 +1078,7 @@ d_entity_string_alloc(D_EntityCtxRWStore *store, String8 string)
       }
     }
   }
-  
+
   //- rjf: fill node
   String8 result = {0};
   if(node != 0)
@@ -1203,7 +1216,7 @@ d_entity_release(D_EntityCtxRWStore *store, D_Entity *entity)
   {
     DLLRemove_NPZ(&d_entity_nil, entity->parent->first, entity->parent->last, entity, next, prev);
   }
-  
+
   // rjf: walk every entity in this tree, free each
   if(entity != &d_entity_nil)
   {
@@ -1587,7 +1600,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         module->vaddr_range = event->vaddr_rng;
         module->os = process->os;
         D_Entity *first_module = d_entity_child_from_kind(process, D_EntityKind_Module);
-        if(first_module == module && process->string.size == 0)
+        if(first_module == module)
         {
           d_entity_equip_string(store, process, event->string);
         }
@@ -1609,6 +1622,7 @@ d_entity_store_apply_events(D_EntityCtxRWStore *store, D_EventList *list)
         }
         d_entity_equip_string(store, debug_info_path, path_normalized_from_string(scratch.arena, event->string));
         debug_info_path->timestamp = event->timestamp;
+        debug_info_path->dbg_info_key = event->dbg_info_key;
         scratch_end(scratch);
       }break;
       
@@ -2082,6 +2096,31 @@ d_info_from_module(Access *access, D_Handle module)
   return result;
 }
 
+internal D_SymbolName
+d_symbol_name_from_module_voff(Arena *arena, Access *access, D_Handle module, RDI_Parsed *rdi, U64 voff)
+{
+  D_SymbolName result = {0};
+  RDI_Symbol *procedure = rdi_procedure_from_voff(rdi, voff);
+  result.name = fully_qualified_str8_from_rdi_symbol(arena, rdi, procedure);
+  if(result.name.size != 0)
+  {
+    result.kind = D_SymbolNameKind_DebugInfo;
+    result.voff = rdi_first_voff_from_procedure(rdi, procedure);
+  }
+  else
+  {
+    D_ModuleInfo *info = d_info_from_module(access, module);
+    MachO_CodeSymbol *symbol = macho_code_symbol_from_voff(info->macho_code_symbols, voff);
+    if(symbol != 0)
+    {
+      result.kind = D_SymbolNameKind_SymbolTable;
+      result.name = str8_copy(arena, symbol->name);
+      result.voff = symbol->voff;
+    }
+  }
+  return result;
+}
+
 internal U64
 d_entry_point_voff_from_module(D_Handle module_handle)
 {
@@ -2106,6 +2145,884 @@ d_initial_debug_info_path_from_module(Arena *arena, D_Handle module_handle)
   Access *access = access_open();
   String8 result = str8_copy(arena, d_info_from_module(access, module_handle)->local_debug_info_path);
   access_close(access);
+  return result;
+}
+
+internal String8
+d_macho_unwind_info_data_from_module(Arena *arena, D_Handle module_handle)
+{
+  Access *access = access_open();
+  String8 result = str8_copy(arena, d_info_from_module(access, module_handle)->macho_unwind_info_data);
+  access_close(access);
+  return result;
+}
+
+internal Rng1U64
+d_macho_function_start_voff_range_from_module_voff(D_Handle module_handle, U64 voff)
+{
+  Rng1U64 result = {0};
+  Access *access = access_open();
+  U64Array starts = d_info_from_module(access, module_handle)->macho_function_start_voffs;
+  if(starts.count != 0 && starts.v[0] <= voff)
+  {
+    U64 min_idx = 0;
+    U64 opl_idx = starts.count;
+    for(; min_idx + 1 < opl_idx;)
+    {
+      U64 mid_idx = (min_idx + opl_idx)/2;
+      if(starts.v[mid_idx] <= voff)
+      {
+        min_idx = mid_idx;
+      }
+      else
+      {
+        opl_idx = mid_idx;
+      }
+    }
+    result.min = starts.v[min_idx];
+    result.max = (min_idx + 1 < starts.count) ? starts.v[min_idx + 1] : max_U64;
+  }
+  access_close(access);
+  return result;
+}
+
+////////////////////////////////
+//~ rjf: Unwinding Functions
+
+internal String8
+d_eh_frame_hdr_from_eh_frame(Arena *arena, String8 eh_frame_data, U64 eh_frame_vaddr, Arch arch, EH_PtrCtx *eh_ptr_ctx, B32 require_terminator)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  String8 result = {0};
+  U64 fde_cap = eh_frame_data.size / sizeof(U32);
+  U64 fde_count = 0;
+  B32 terminated = 0;
+  U64 *fde_offsets = push_array(scratch.arena, U64, fde_cap);
+  DW_FDE *fdes = push_array(scratch.arena, DW_FDE, fde_cap);
+  for(U64 cursor = 0; cursor + sizeof(U32) <= eh_frame_data.size;)
+  {
+    U32 length = 0;
+    str8_deserial_read_struct(eh_frame_data, cursor, &length);
+    if(length == 0)
+    {
+      terminated = 1;
+      break;
+    }
+    DW_CFIHeader desc = {0};
+    eh_read_cfi_header(eh_frame_data, cursor, &desc);
+    U64 entry_size = dim_1u64(desc.entry_range);
+    if(entry_size == 0 || desc.entry_range.min != cursor || desc.entry_range.max > eh_frame_data.size)
+    {
+      break;
+    }
+    if(desc.kind == DW_CFIKind_FDE)
+    {
+      U64 cie_off = max_U64;
+      if(desc.cie_pointer <= desc.cie_pointer_off)
+      {
+        cie_off = desc.cie_pointer_off - desc.cie_pointer;
+      }
+      DW_CFIHeader cie_desc = {0};
+      if(cie_off < eh_frame_data.size)
+      {
+        eh_read_cfi_header(eh_frame_data, cie_off, &cie_desc);
+        if(cie_desc.entry_range.max <= eh_frame_data.size && cie_desc.kind == DW_CFIKind_CIE)
+        {
+          DW_CIE cie = {0};
+          DW_FDE fde = {0};
+          String8 cie_data = str8_substr(eh_frame_data, cie_desc.entry_range);
+          String8 fde_data = str8_substr(eh_frame_data, desc.entry_range);
+          if(eh_read_cie(cie_data, 0, cie_desc.fmt, arch, eh_frame_vaddr + cie_off, eh_ptr_ctx, &cie) != 0 &&
+             eh_read_fde(fde_data, 0, desc.fmt, arch, eh_frame_vaddr + cursor, eh_ptr_ctx, &cie, &fde) != 0 &&
+             fde.pc_range.min < fde.pc_range.max &&
+             fde_count < fde_cap)
+          {
+            fde_offsets[fde_count] = eh_frame_vaddr + cursor;
+            fdes[fde_count] = fde;
+            fde_count += 1;
+          }
+        }
+      }
+    }
+    cursor += entry_size;
+  }
+  if(fde_count != 0 && (!require_terminator || terminated))
+  {
+    result = eh_frame_hdr_from_call_frame_info(arena, fde_count, fde_offsets, fdes);
+  }
+  scratch_end(scratch);
+  return result;
+}
+
+internal String8
+d_eh_frame_hdr_from_elf_process(Arena *arena, D_Handle process, U64 base_vaddr, U64 eh_frame_vaddr, Arch arch, EH_PtrCtx *ptr_ctx)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  String8 result = {0};
+  U8 header_bytes[sizeof(ELF_Hdr64)] = {0};
+  if(base_vaddr <= max_U64 - sizeof(header_bytes))
+  {
+    U64 read_size = d_process_read(process, r1u64(base_vaddr, base_vaddr + sizeof(header_bytes)), header_bytes);
+    String8 header_data = str8(header_bytes, read_size);
+    ELF_Class elf_class = header_bytes[ELF_Identifier_Class];
+    U64 header_size = elf_hdr_size_from_class(elf_class);
+    if(header_size != 0 && read_size >= header_size &&
+       str8_match(str8_prefix(header_data, elf_magic_string.size), elf_magic_string, 0) &&
+       header_bytes[ELF_Identifier_Data] == ELF_Data_2LSB)
+    {
+      ELF_Hdr64 header = elf_hdr64_from_class_data(elf_class, header_data);
+      U64 phdr_size = elf_phdr_size_from_class(elf_class);
+      U64 phdrs_size = (U64)header.e_phnum * header.e_phentsize;
+      // Use the loaded image, not a possibly replaced file at its old path.
+      if((header.e_type == ELF_Type_Exec || header.e_type == ELF_Type_Dyn) &&
+         arch_from_elf_machine(header.e_machine) == arch &&
+         phdr_size != 0 && header.e_phentsize == phdr_size &&
+         header.e_phoff <= MB(1) && phdrs_size <= MB(1) - header.e_phoff &&
+         base_vaddr <= max_U64 - header.e_phoff - phdrs_size)
+      {
+        U64 phdrs_vaddr = base_vaddr + header.e_phoff;
+        String8 phdrs = d_data_from_process_vaddr_range(scratch.arena, process, r1u64(phdrs_vaddr, phdrs_vaddr + phdrs_size), 0);
+        U64 rebase = header.e_type == ELF_Type_Dyn ? base_vaddr : 0;
+        for(U64 idx = 0; phdrs.size == phdrs_size && idx < header.e_phnum; idx += 1)
+        {
+          ELF_Phdr64 phdr = elf_phdr64_from_class_data(elf_class, str8_skip(phdrs, idx*phdr_size));
+          if(phdr.p_type == ELF_PType_Load && (phdr.p_flags & ELF_PFlag_Read) &&
+             phdr.p_filesz <= phdr.p_memsz && phdr.p_vaddr <= max_U64 - rebase)
+          {
+            U64 load_vaddr = rebase + phdr.p_vaddr;
+            if(phdr.p_filesz <= max_U64 - load_vaddr &&
+               eh_frame_vaddr >= load_vaddr && eh_frame_vaddr - load_vaddr < phdr.p_filesz)
+            {
+              // The segment bounds the read; the CFI terminator bounds the records.
+              U64 size = Min(phdr.p_filesz - (eh_frame_vaddr - load_vaddr), MB(16));
+              String8 data = d_data_from_process_vaddr_range(scratch.arena, process, r1u64(eh_frame_vaddr, eh_frame_vaddr + size), 0);
+              result = d_eh_frame_hdr_from_eh_frame(arena, data, eh_frame_vaddr, arch, ptr_ctx, 1);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  scratch_end(scratch);
+  return result;
+}
+
+internal U64 *
+d_unwind_reg_from_macho_reg__macho_x64(X64_RegBlock *regs, MachO_UnwindX64Reg macho_reg)
+{
+  local_persist U64 dummy = {0};
+  U64 *result = &dummy;
+  switch(macho_reg)
+  {
+    case MachO_UnwindX64Reg_Null:{}break;
+    case MachO_UnwindX64Reg_RBX:{result = &regs->rbx;}break;
+    case MachO_UnwindX64Reg_R12:{result = &regs->r12;}break;
+    case MachO_UnwindX64Reg_R13:{result = &regs->r13;}break;
+    case MachO_UnwindX64Reg_R14:{result = &regs->r14;}break;
+    case MachO_UnwindX64Reg_R15:{result = &regs->r15;}break;
+    case MachO_UnwindX64Reg_RBP:{result = &regs->rbp;}break;
+  }
+  return result;
+}
+
+internal B32
+d_macho_compact_unwind_x64_mode_is_supported(U32 encoding)
+{
+  B32 result = 0;
+  switch(encoding & MACHO_UNWIND_X64_MODE_MASK)
+  {
+    case MACHO_UNWIND_X64_MODE_RBP_FRAME:
+    case MACHO_UNWIND_X64_MODE_STACK_IMMD:
+    case MACHO_UNWIND_X64_MODE_STACK_IND:
+    {
+      result = 1;
+    }break;
+  }
+  return result;
+}
+
+internal B32
+d_macho_compact_unwind_x64_frameless_stack_size_from_encoding(D_Handle process_handle, U64 module_base_vaddr, MachO_UnwindInfoLookupResult *lookup, B32 *is_stale_out, U64 endt_us, U64 *stack_size_out)
+{
+  B32 result = 0;
+  U32 encoding = lookup->encoding;
+  switch(encoding & MACHO_UNWIND_X64_MODE_MASK)
+  {
+    case MACHO_UNWIND_X64_MODE_STACK_IMMD:
+    {
+      *stack_size_out = ((encoding & MACHO_UNWIND_X64_FRAMELESS_STACK_SIZE) >> 16)*8;
+      result = 1;
+    }break;
+    case MACHO_UNWIND_X64_MODE_STACK_IND:
+    {
+      U64 stack_size_imm_voff = lookup->voff_range.min + ((encoding & MACHO_UNWIND_X64_FRAMELESS_STACK_SIZE) >> 16);
+      U64 stack_adjust = ((encoding & MACHO_UNWIND_X64_FRAMELESS_STACK_ADJUST) >> 13);
+      U32 stack_size_imm = 0;
+      if(d_process_memory_read_struct(process_handle, module_base_vaddr + stack_size_imm_voff, is_stale_out, &stack_size_imm, endt_us) &&
+         !*is_stale_out)
+      {
+        *stack_size_out = stack_size_imm + stack_adjust*8;
+        result = 1;
+      }
+    }break;
+  }
+  return result;
+}
+
+internal B32
+d_macho_compact_unwind_x64_cfa_from_encoding(D_Handle process_handle, U64 module_base_vaddr, MachO_UnwindInfoLookupResult *lookup, X64_RegBlock *regs, B32 *is_stale_out, U64 endt_us, U64 *cfa_out)
+{
+  B32 result = 0;
+  switch(lookup->encoding & MACHO_UNWIND_X64_MODE_MASK)
+  {
+    case MACHO_UNWIND_X64_MODE_RBP_FRAME:
+    {
+      *cfa_out = regs->rbp + 16;
+      result = 1;
+    }break;
+    case MACHO_UNWIND_X64_MODE_STACK_IMMD:
+    case MACHO_UNWIND_X64_MODE_STACK_IND:
+    {
+      U64 stack_size = 0;
+      if(d_macho_compact_unwind_x64_frameless_stack_size_from_encoding(process_handle, module_base_vaddr, lookup, is_stale_out, endt_us, &stack_size))
+      {
+        *cfa_out = regs->rsp + stack_size;
+        result = 1;
+      }
+    }break;
+  }
+  return result;
+}
+
+internal D_UnwindStepResult
+d_unwind_step__macho_x64(D_Handle process_handle, D_Handle module_handle, U64 module_base_vaddr, U64 lookup_pc, X64_RegBlock *regs, U8 *reg_valid, U64 endt_us)
+{
+  U8 caller_valid[sizeof(*regs)];
+  uwnd_reg_valid_from_abi(Arch_x64, OperatingSystem_Mac, reg_valid, caller_valid);
+  B32 is_stale = 0;
+  B32 is_good = 1;
+  Temp scratch = scratch_begin(0, 0);
+  U64 rip_voff = lookup_pc - module_base_vaddr;
+  String8 unwind_info_data = d_macho_unwind_info_data_from_module(scratch.arena, module_handle);
+  MachO_UnwindInfoLookupResult lookup = {0};
+  if(!macho_unwind_info_lookup(unwind_info_data, rip_voff, &lookup))
+  {
+    is_good = 0;
+  }
+  if(is_good) switch(lookup.encoding & MACHO_UNWIND_X64_MODE_MASK)
+  {
+    case MACHO_UNWIND_X64_MODE_RBP_FRAME:
+    {
+      if(!uwnd_reg_is_valid(Arch_x64, reg_valid, X64_RegCode_rbp)) {is_good = 0; break;}
+      U64 rbp = regs->rbp;
+      U64 saved_rbp = 0;
+      U64 saved_rip = 0;
+      if(!d_process_memory_read_struct(process_handle, rbp, &is_stale, &saved_rbp, endt_us) ||
+         !d_process_memory_read_struct(process_handle, rbp + 8, &is_stale, &saved_rip, endt_us) ||
+         is_stale)
+      {
+        is_good = 0;
+        break;
+      }
+      U64 saved_regs = rbp - ((lookup.encoding & MACHO_UNWIND_X64_RBP_FRAME_OFFSET) >> 16)*8;
+      U32 saved_regs_locations = (lookup.encoding & MACHO_UNWIND_X64_RBP_FRAME_REGISTERS);
+      for(U32 idx = 0; idx < 5; idx += 1)
+      {
+        MachO_UnwindX64Reg macho_reg = (MachO_UnwindX64Reg)(saved_regs_locations & 0x7);
+        if(macho_reg == MachO_UnwindX64Reg_RBP || macho_reg > MachO_UnwindX64Reg_R15)
+        {
+          is_good = 0;
+          break;
+        }
+        else if(macho_reg != MachO_UnwindX64Reg_Null)
+        {
+          U64 value = 0;
+          U64 addr = saved_regs + idx*8;
+          if(!d_process_memory_read_struct(process_handle, addr, &is_stale, &value, endt_us) ||
+             is_stale)
+          {
+            is_good = 0;
+            break;
+          }
+          U64 *reg = d_unwind_reg_from_macho_reg__macho_x64(regs, macho_reg);
+          *reg = value;
+          U64 off = (U8 *)reg - (U8 *)regs;
+          uwnd_reg_set_valid(caller_valid, r1u16(off, off+8), 1);
+        }
+        saved_regs_locations >>= 3;
+      }
+      if(is_good)
+      {
+        regs->rbp = saved_rbp;
+        uwnd_reg_mark_valid(Arch_x64, caller_valid, X64_RegCode_rbp, 0);
+        regs->rip = saved_rip;
+        regs->rsp = rbp + 16;
+      }
+    }break;
+    case MACHO_UNWIND_X64_MODE_STACK_IMMD:
+    case MACHO_UNWIND_X64_MODE_STACK_IND:
+    {
+      if(!uwnd_reg_is_valid(Arch_x64, reg_valid, X64_RegCode_rsp)) {is_good = 0; break;}
+      U64 stack_size = 0;
+      U32 reg_count = ((lookup.encoding & MACHO_UNWIND_X64_FRAMELESS_STACK_REG_COUNT) >> 10);
+      U32 permutation = (lookup.encoding & MACHO_UNWIND_X64_FRAMELESS_STACK_REG_PERMUTATION);
+      U32 regs_saved[6] = {0};
+      if(!d_macho_compact_unwind_x64_frameless_stack_size_from_encoding(process_handle, module_base_vaddr, &lookup, &is_stale, endt_us, &stack_size) ||
+         stack_size < 8 + reg_count*8 ||
+         !macho_unwind_x64_saved_regs_from_permutation(reg_count, permutation, regs_saved))
+      {
+        is_good = 0;
+        break;
+      }
+      U64 saved_regs = regs->rsp + stack_size - 8 - reg_count*8;
+      for(U32 idx = 0; idx < reg_count; idx += 1)
+      {
+        MachO_UnwindX64Reg macho_reg = (MachO_UnwindX64Reg)regs_saved[idx];
+        if(macho_reg == MachO_UnwindX64Reg_Null || macho_reg > MachO_UnwindX64Reg_RBP)
+        {
+          is_good = 0;
+          break;
+        }
+        U64 value = 0;
+        U64 addr = saved_regs + idx*8;
+        if(!d_process_memory_read_struct(process_handle, addr, &is_stale, &value, endt_us) ||
+           is_stale)
+        {
+          is_good = 0;
+          break;
+        }
+        U64 *reg = d_unwind_reg_from_macho_reg__macho_x64(regs, macho_reg);
+        *reg = value;
+        U64 off = (U8 *)reg - (U8 *)regs;
+        uwnd_reg_set_valid(caller_valid, r1u16(off, off+8), 1);
+      }
+      if(is_good)
+      {
+        U64 return_addr_location = saved_regs + reg_count*8;
+        U64 saved_rip = 0;
+        if(!d_process_memory_read_struct(process_handle, return_addr_location, &is_stale, &saved_rip, endt_us) ||
+           is_stale)
+        {
+          is_good = 0;
+          break;
+        }
+        regs->rip = saved_rip;
+        regs->rsp = return_addr_location + 8;
+      }
+    }break;
+    default:
+    {
+      is_good = 0;
+    }break;
+  }
+  if(is_good && !is_stale)
+  {
+    uwnd_reg_mark_valid(Arch_x64, caller_valid, X64_RegCode_rip, 0);
+    uwnd_reg_mark_valid(Arch_x64, caller_valid, X64_RegCode_rsp, 0);
+    MemoryCopy(reg_valid, caller_valid, sizeof(*regs));
+  }
+  scratch_end(scratch);
+  D_UnwindStepResult result = {0};
+  if(!is_good) {result.flags |= D_UnwindFlag_Error;}
+  if(is_stale) {result.flags |= D_UnwindFlag_Stale;}
+  return result;
+}
+
+internal B32
+d_macho_compact_unwind_arm64_mode_is_supported(U32 encoding)
+{
+  B32 result = 0;
+  switch(encoding & MACHO_UNWIND_ARM64_MODE_MASK)
+  {
+    case MACHO_UNWIND_ARM64_MODE_FRAMELESS:
+    case MACHO_UNWIND_ARM64_MODE_FRAME:
+    {
+      result = 1;
+    }break;
+  }
+  return result;
+}
+
+internal U64
+d_macho_compact_unwind_arm64_frame_saved_reg_slots_from_encoding(U32 encoding, D_MachOCompactArm64FrameRegSlot *slots, U64 slots_cap)
+{
+  U32 saved_register_bits = encoding & 0xfff;
+  U64 count = 0;
+  S32 cfa_off = -24;
+#define EmitPair(bit, reg_a, reg_b, size) \
+  if(saved_register_bits & (bit)) \
+  { \
+    if(count < slots_cap) { slots[count] = (D_MachOCompactArm64FrameRegSlot){(reg_a), cfa_off, (size)}; } \
+    count += 1; \
+    cfa_off -= 8; \
+    if(count < slots_cap) { slots[count] = (D_MachOCompactArm64FrameRegSlot){(reg_b), cfa_off, (size)}; } \
+    count += 1; \
+    cfa_off -= 8; \
+  }
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_X19_X20_PAIR, ARM64_RegCode_x19, ARM64_RegCode_x20, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_X21_X22_PAIR, ARM64_RegCode_x21, ARM64_RegCode_x22, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_X23_X24_PAIR, ARM64_RegCode_x23, ARM64_RegCode_x24, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_X25_X26_PAIR, ARM64_RegCode_x25, ARM64_RegCode_x26, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_X27_X28_PAIR, ARM64_RegCode_x27, ARM64_RegCode_x28, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_D8_D9_PAIR,   ARM64_RegCode_q8,  ARM64_RegCode_q9,  8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_D10_D11_PAIR, ARM64_RegCode_q10, ARM64_RegCode_q11, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_D12_D13_PAIR, ARM64_RegCode_q12, ARM64_RegCode_q13, 8);
+  EmitPair(MACHO_UNWIND_ARM64_FRAME_D14_D15_PAIR, ARM64_RegCode_q14, ARM64_RegCode_q15, 8);
+#undef EmitPair
+  return count;
+}
+
+internal B32
+d_macho_compact_unwind_arm64_write_reg_slot(ARM64_RegBlock *regs, D_MachOCompactArm64FrameRegSlot *slot, U64 value)
+{
+  B32 result = 1;
+  switch(slot->reg_code)
+  {
+    case ARM64_RegCode_x19: {regs->x19 = value;}break;
+    case ARM64_RegCode_x20: {regs->x20 = value;}break;
+    case ARM64_RegCode_x21: {regs->x21 = value;}break;
+    case ARM64_RegCode_x22: {regs->x22 = value;}break;
+    case ARM64_RegCode_x23: {regs->x23 = value;}break;
+    case ARM64_RegCode_x24: {regs->x24 = value;}break;
+    case ARM64_RegCode_x25: {regs->x25 = value;}break;
+    case ARM64_RegCode_x26: {regs->x26 = value;}break;
+    case ARM64_RegCode_x27: {regs->x27 = value;}break;
+    case ARM64_RegCode_x28: {regs->x28 = value;}break;
+    case ARM64_RegCode_q8:  {regs->q8.u64[0]  = value;}break;
+    case ARM64_RegCode_q9:  {regs->q9.u64[0]  = value;}break;
+    case ARM64_RegCode_q10: {regs->q10.u64[0] = value;}break;
+    case ARM64_RegCode_q11: {regs->q11.u64[0] = value;}break;
+    case ARM64_RegCode_q12: {regs->q12.u64[0] = value;}break;
+    case ARM64_RegCode_q13: {regs->q13.u64[0] = value;}break;
+    case ARM64_RegCode_q14: {regs->q14.u64[0] = value;}break;
+    case ARM64_RegCode_q15: {regs->q15.u64[0] = value;}break;
+    default: {result = 0;}break;
+  }
+  return result;
+}
+
+internal B32
+d_macho_compact_unwind_arm64_cfa_from_encoding(MachO_UnwindInfoLookupResult *lookup, ARM64_RegBlock *regs, U64 *cfa_out)
+{
+  B32 result = 0;
+  switch(lookup->encoding & MACHO_UNWIND_ARM64_MODE_MASK)
+  {
+    case MACHO_UNWIND_ARM64_MODE_FRAMELESS:
+    {
+      U64 stack_size = ((lookup->encoding & MACHO_UNWIND_ARM64_FRAMELESS_STACK_SIZE_MASK) >> 12)*16;
+      *cfa_out = regs->sp + stack_size;
+      result = 1;
+    }break;
+    case MACHO_UNWIND_ARM64_MODE_FRAME:
+    {
+      if(regs->fp != 0)
+      {
+        *cfa_out = regs->fp + 16;
+        result = 1;
+      }
+    }break;
+  }
+  return result;
+}
+
+internal B32
+d_unwind_arm64_cfa_from_frame_pointer(ARM64_RegBlock *regs, U64 *cfa_out)
+{
+  B32 result = 0;
+  if(regs->fp != 0)
+  {
+    *cfa_out = regs->fp + 16;
+    result = 1;
+  }
+  return result;
+}
+
+internal U32
+d_arm64_gpr_index_from_reg_code(ARCH_RegCode code)
+{
+  U32 result = max_U32;
+  if(code >= ARM64_RegCode_x0 && code <= ARM64_RegCode_lr) {result = code-ARM64_RegCode_x0;}
+  else if(code == ARM64_RegCode_x29) {result = 29;}
+  else if(code == ARM64_RegCode_x30) {result = 30;}
+  else if(code >= ARM64_RegCode_w0 && code <= ARM64_RegCode_w30) {result = code-ARM64_RegCode_w0;}
+  return result;
+}
+
+internal D_ARM64StackInst
+d_arm64_stack_inst(U32 word)
+{
+  D_ARM64StackInst result = {0};
+  result.dst = word & 31;
+  result.base = (word >> 5) & 31;
+  if((word & 0xbf800000) == 0x91000000 &&
+     (result.dst == 31 || result.dst == 29) && (result.base == 31 || result.base == 29))
+  {
+    result.adjust = 1;
+    result.offset = (S64)((word >> 10) & 0xfff) << ((word & (1u << 22)) ? 12 : 0);
+    if(word & (1u << 30)) {result.offset = -result.offset;}
+  }
+  // 64-bit integer or D-register pairs, with an SP/FP base.
+  else if(((word & 0xfe000000) == 0xa8000000 || (word & 0xfe000000) == 0x6c000000) &&
+          (result.base == 31 || result.base == 29))
+  {
+    result.pair = 1;
+    result.vector = !!(word & (1u << 26));
+    result.load = !!(word & (1u << 22));
+    result.mode = (word >> 23) & 3;
+    result.reg[0] = word & 31;
+    result.reg[1] = (word >> 10) & 31;
+    result.offset = (S64)((word >> 15) & 0x7f);
+    if(result.offset & 0x40) {result.offset -= 0x80;}
+    result.offset *= 8;
+  }
+  return result;
+}
+
+// Execute only a recognized, straight-line restore sequence on a register
+// copy. No target registers or memory are written. The scan budget is a work
+// limit, not an assumption about prologue/epilogue length.
+internal B32
+d_unwind_arm64_epilogue(D_Handle process, Rng1U64 function, ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us, B32 *stale_out, U64 *cfa_out)
+{
+  ARM64_RegBlock caller = *regs;
+  U8 caller_valid[sizeof(*regs)];
+  uwnd_reg_valid_from_abi(Arch_arm64, OperatingSystem_Mac, reg_valid, caller_valid);
+  B32 lr_valid = uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_x30);
+  for(U64 pc = regs->pc; pc < function.max && pc-regs->pc < 256; pc += 4)
+  {
+    U32 word = 0;
+    if(!d_process_memory_read_struct(process, pc, stale_out, &word, endt_us) || *stale_out) {return 0;}
+    if(word == 0xd65f03c0) // RET LR
+    {
+      if(caller.lr == 0 || !lr_valid || !uwnd_reg_is_valid(Arch_arm64, caller_valid, ARM64_RegCode_sp)) {return 0;}
+      *cfa_out = caller.sp;
+      caller.pc = caller.lr;
+      caller.lr = 0;
+      *regs = caller;
+      uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_pc, 0);
+      MemoryCopy(reg_valid, caller_valid, sizeof(*regs));
+      return 1;
+    }
+    if(word == 0xd503201f) {continue;} // NOP
+    D_ARM64StackInst inst = d_arm64_stack_inst(word);
+    if(inst.adjust && inst.dst == 31 && inst.offset >= 0)
+    {
+      if(!uwnd_reg_is_valid(Arch_arm64, caller_valid, inst.base == 31 ? ARM64_RegCode_sp : ARM64_RegCode_x29)) {return 0;}
+      caller.sp = (inst.base == 31 ? caller.sp : caller.fp) + inst.offset;
+      uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_sp, 0);
+    }
+    else if(inst.pair && inst.load && inst.mode != 0 &&
+            (inst.mode == 2 || (inst.base == 31 && inst.offset >= 0)))
+    {
+      U64 base = (inst.base == 31 ? caller.sp : caller.fp);
+      if(!uwnd_reg_is_valid(Arch_arm64, caller_valid, inst.base == 31 ? ARM64_RegCode_sp : ARM64_RegCode_x29)) {return 0;}
+      U64 addr = base + (inst.mode == 1 ? 0 : inst.offset);
+      U64 values[2] = {0};
+      if(!d_process_memory_read(process, r1u64(addr, addr+16), stale_out, values, endt_us) || *stale_out) {return 0;}
+      for(U32 i = 0; i < 2; i += 1)
+      {
+        if(inst.vector) {(&caller.q0)[inst.reg[i]].u64[0] = values[i];}
+        else if(inst.reg[i] != 31) {(&caller.x0)[inst.reg[i]] = values[i];}
+        if(!inst.vector && inst.reg[i] == 30) {lr_valid = 1;}
+        if((inst.vector && inst.reg[i] >= 8 && inst.reg[i] <= 15) ||
+           (!inst.vector && inst.reg[i] >= 19 && inst.reg[i] <= 29))
+        {
+          uwnd_reg_mark_valid(Arch_arm64, caller_valid, (inst.vector ? ARM64_RegCode_q0 : ARM64_RegCode_x0)+inst.reg[i], 8);
+        }
+      }
+      if(inst.mode != 2) {caller.sp = base + inst.offset;}
+    }
+    else {return 0;}
+  }
+  return 0;
+}
+
+// Derive a stopped-PC row from the executed straight-line prefix. At a branch
+// we may use the compact body row only if the prefix has established that row.
+internal B32
+d_unwind_arm64_prefix(D_Handle process, Rng1U64 function, MachO_UnwindInfoLookupResult *lookup,
+                      ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us, B32 *stale_out, B32 *body_out, U64 *cfa_out)
+{
+  Temp scratch = scratch_begin(0, 0);
+  U64 function_start = function.min;
+  B32 good = regs->pc >= function_start && (regs->pc-function_start)%4 == 0;
+  good = good && uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_sp);
+  U64 size = good ? Min(regs->pc-function_start, KB(4)) : 0;
+  U32 *code = push_array_no_zero(scratch.arena, U32, size/4);
+  if(size != 0) {good = d_process_memory_read(process, r1u64(function_start, function_start+size), stale_out, code, endt_us);}
+  S64 sp = 0, fp = 0, slots[64] = {0};
+  B32 fp_known = 0;
+  U64 saved = 0, modified = 0;
+  U64 preserved = (0xfffull << 19) | (0xffull << 40); // x19-LR, d8-d15
+  U32 mode = lookup->encoding & MACHO_UNWIND_ARM64_MODE_MASK;
+  for(U64 off = 0; good && !*stale_out && off < size; off += 4)
+  {
+    U32 word = code[off/4];
+    D_ARM64StackInst inst = d_arm64_stack_inst(word);
+    if(inst.adjust)
+    {
+      if(inst.base == 29 && !fp_known) {good = 0; break;}
+      S64 value = (inst.base == 31 ? sp : fp) + inst.offset;
+      if(inst.dst == 31) {sp = value;}
+      else {fp = value; fp_known = 1; modified |= 1ull << 29;}
+      if(sp > 0) {good = 0;}
+    }
+    else if(inst.pair && inst.mode != 0)
+    {
+      if((inst.base == 29 && !fp_known) || (inst.base != 31 && inst.mode != 2)) {good = 0; break;}
+      S64 addr = (inst.base == 31 ? sp : fp) + (inst.mode == 1 ? 0 : inst.offset);
+      for(U32 i = 0; i < 2; i += 1)
+      {
+        U32 reg = inst.reg[i] + (inst.vector ? 32 : 0);
+        U64 bit = 1ull << reg;
+        S64 location = addr + i*8;
+        if(preserved & bit)
+        {
+          if(!inst.load && !(modified & bit)) {slots[reg] = location; saved |= bit;}
+          else if(inst.load && (saved & bit) && slots[reg] == location)
+          {
+            saved &= ~bit;
+            modified &= ~bit;
+            if(reg == 29) {fp_known = 0;}
+          }
+          else if(inst.load) {modified |= bit;}
+        }
+      }
+      if(inst.mode != 2) {sp += inst.offset;}
+    }
+    else
+    {
+      DASM_Inst decoded = dasm_inst_from_code(scratch.arena, Arch_arm64, function_start+off, str8((U8 *)&code[off/4], 4), DASM_Syntax_Intel);
+      if(decoded.flags & DASM_InstFlag_Call) {modified |= 1ull << 30;}
+      else if(decoded.flags & (DASM_InstFlag_Branch|DASM_InstFlag_UnconditionalJump|DASM_InstFlag_Return))
+      {
+        // A branch directly to RET cannot rejoin this prefix. A stop before
+        // that return therefore proves the conditional branch fell through.
+        if((decoded.flags & DASM_InstFlag_Branch) &&
+           !(decoded.flags & (DASM_InstFlag_UnconditionalJump|DASM_InstFlag_Return)) &&
+           decoded.dst_vaddr > regs->pc && decoded.dst_vaddr < function.max &&
+           function.max-decoded.dst_vaddr >= sizeof(U32))
+        {
+          U32 target_word = 0;
+          if(d_process_memory_read_struct(process, decoded.dst_vaddr, stale_out, &target_word, endt_us) &&
+             !*stale_out && target_word == 0xd65f03c0) // RET LR
+          {
+            continue;
+          }
+        }
+        if(mode == MACHO_UNWIND_ARM64_MODE_FRAMELESS)
+        {
+          *body_out = (sp == -(S64)(((lookup->encoding & MACHO_UNWIND_ARM64_FRAMELESS_STACK_SIZE_MASK) >> 12)*16) &&
+                       !(modified & (1ull << 30)));
+        }
+        else if(fp_known && (saved & (3ull << 29)) == (3ull << 29) && slots[29] == fp && slots[30] == fp+8 && fp == -16)
+        {
+          D_MachOCompactArm64FrameRegSlot expected[18] = {0};
+          U64 count = d_macho_compact_unwind_arm64_frame_saved_reg_slots_from_encoding(lookup->encoding, expected, ArrayCount(expected));
+          *body_out = 1;
+          for(U64 i = 0; i < count; i += 1)
+          {
+            U32 reg = (expected[i].reg_code >= ARM64_RegCode_q8 ? 40 + expected[i].reg_code-ARM64_RegCode_q8 : 19 + expected[i].reg_code-ARM64_RegCode_x19);
+            if(!(saved & (1ull << reg)) || slots[reg] != expected[i].cfa_off) {*body_out = 0;}
+          }
+        }
+        good = 0;
+      }
+      else if(decoded.size != 4 || (decoded.flags & (DASM_InstFlag_ChangesStackPointer|DASM_InstFlag_ChangesStackPointerVariably))) {good = 0;}
+      else
+      {
+        // An unsaved write makes that caller register unavailable. Saved
+        // originals remain recoverable from their stack locations.
+        U32 reg = d_arm64_gpr_index_from_reg_code(decoded.dst_reg_code);
+        if(reg < 31) {modified |= (1ull << reg) & preserved;}
+        if(reg == 29) {fp_known = 0;}
+      }
+    }
+  }
+  if(size != regs->pc-function_start || (modified & ~saved & preserved)) {good = 0;}
+  if(good && !*stale_out)
+  {
+    ARM64_RegBlock caller = *regs;
+    U8 caller_valid[sizeof(*regs)];
+    uwnd_reg_valid_from_abi(Arch_arm64, OperatingSystem_Mac, reg_valid, caller_valid);
+    B32 lr_valid = uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_x30);
+    U64 cfa = regs->sp - sp;
+    for(U32 reg = 19; good && reg < 48; reg += 1)
+    {
+      if(saved & (1ull << reg))
+      {
+        U64 value = 0;
+        good = d_process_memory_read_struct(process, cfa+slots[reg], stale_out, &value, endt_us);
+        if(reg < 31) {(&caller.x0)[reg] = value;}
+        else {(&caller.q0)[reg-32].u64[0] = value;}
+        if(good)
+        {
+          if(reg == 30) {lr_valid = 1;}
+          else {uwnd_reg_mark_valid(Arch_arm64, caller_valid, reg < 31 ? ARM64_RegCode_x0+reg : ARM64_RegCode_q0+reg-32, 8);}
+        }
+      }
+    }
+    if(good && !*stale_out && caller.lr != 0 && lr_valid)
+    {
+      *cfa_out = cfa;
+      caller.sp = cfa;
+      caller.pc = caller.lr;
+      caller.lr = 0;
+      *regs = caller;
+      uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_pc, 0);
+      MemoryCopy(reg_valid, caller_valid, sizeof(*regs));
+    }
+    else {good = 0;}
+  }
+  scratch_end(scratch);
+  return good && !*stale_out;
+}
+
+internal D_UnwindStepResult
+d_unwind_step__frame_pointer_arm64(D_Handle process_handle, ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us)
+{
+  B32 is_good = 0;
+  B32 is_stale = 0;
+  U64 frame_record[2] = {0};
+  U64 frame_fp = regs->fp;
+  if(frame_fp != 0 && uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_x29))
+  {
+    B32 read = d_process_memory_read(process_handle, r1u64(frame_fp, frame_fp + sizeof(frame_record)), &is_stale, frame_record, endt_us);
+    if(read && !is_stale)
+    {
+      U64 caller_fp = frame_record[0];
+      U64 caller_lr = frame_record[1];
+      if((caller_fp == 0 || caller_fp > frame_fp) && caller_lr != 0)
+      {
+        regs->fp = caller_fp;
+        regs->lr = caller_lr;
+        regs->sp = frame_fp + 16;
+        regs->pc = caller_lr;
+        // A bare frame chain says nothing about the other saved registers.
+        MemoryZero(reg_valid, sizeof(*regs));
+        uwnd_reg_mark_valid(Arch_arm64, reg_valid, ARM64_RegCode_x29, 0);
+        uwnd_reg_mark_valid(Arch_arm64, reg_valid, ARM64_RegCode_sp, 0);
+        uwnd_reg_mark_valid(Arch_arm64, reg_valid, ARM64_RegCode_pc, 0);
+        is_good = 1;
+      }
+    }
+  }
+
+  D_UnwindStepResult result = {0};
+  if(!is_good) {result.flags |= D_UnwindFlag_Error;}
+  if(is_stale) {result.flags |= D_UnwindFlag_Stale;}
+  return result;
+}
+
+internal D_UnwindStepResult
+d_unwind_step__macho_arm64(D_Handle process_handle, D_Handle module_handle, U64 module_base_vaddr, U64 lookup_pc, ARM64_RegBlock *regs, U8 *reg_valid, U64 endt_us)
+{
+  B32 is_stale = 0;
+  B32 is_good = 0;
+  Temp scratch = scratch_begin(0, 0);
+  U8 caller_valid[sizeof(*regs)];
+  uwnd_reg_valid_from_abi(Arch_arm64, OperatingSystem_Mac, reg_valid, caller_valid);
+
+  {
+    String8 unwind_info_data = d_macho_unwind_info_data_from_module(scratch.arena, module_handle);
+    MachO_UnwindInfoLookupResult lookup = {0};
+    if(macho_unwind_info_lookup(unwind_info_data, lookup_pc - module_base_vaddr, &lookup))
+    {
+      switch(lookup.encoding & MACHO_UNWIND_ARM64_MODE_MASK)
+      {
+        case MACHO_UNWIND_ARM64_MODE_FRAMELESS:
+        {
+          U64 stack_size = ((lookup.encoding & MACHO_UNWIND_ARM64_FRAMELESS_STACK_SIZE_MASK) >> 12)*16;
+          if(regs->lr != 0 && uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_x30) &&
+             uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_sp))
+          {
+            U64 caller_pc = regs->lr;
+            if(caller_pc != regs->pc)
+            {
+              regs->pc = caller_pc;
+              regs->lr = 0;
+              regs->sp += stack_size;
+              is_good = 1;
+            }
+          }
+        }break;
+        case MACHO_UNWIND_ARM64_MODE_FRAME:
+        {
+          U64 frame_record[2] = {0};
+          if(regs->fp != 0 && uwnd_reg_is_valid(Arch_arm64, reg_valid, ARM64_RegCode_x29))
+          {
+            U64 frame_fp = regs->fp;
+            B32 read = d_process_memory_read(process_handle, r1u64(frame_fp, frame_fp + sizeof(frame_record)), &is_stale, frame_record, endt_us);
+            if(read && !is_stale)
+            {
+              U64 caller_fp = frame_record[0];
+              U64 caller_lr = frame_record[1];
+              if((caller_fp == 0 || caller_fp > frame_fp) && caller_lr != 0)
+              {
+                D_MachOCompactArm64FrameRegSlot slots[18] = {0};
+                U64 slot_count = d_macho_compact_unwind_arm64_frame_saved_reg_slots_from_encoding(lookup.encoding, slots, ArrayCount(slots));
+                U64 saved_values[18] = {0};
+                U64 cfa = frame_fp + 16;
+                B32 saved_regs_good = 1;
+                if(slot_count > ArrayCount(slots))
+                {
+                  saved_regs_good = 0;
+                  break;
+                }
+                for(U64 slot_idx = 0; slot_idx < slot_count; slot_idx += 1)
+                {
+                  U64 value = 0;
+                  U64 addr = cfa + (S64)slots[slot_idx].cfa_off;
+                  if(!d_process_memory_read_struct(process_handle, addr, &is_stale, &value, endt_us) ||
+                     is_stale)
+                  {
+                    saved_regs_good = 0;
+                    break;
+                  }
+                  saved_values[slot_idx] = value;
+                }
+                if(is_stale || saved_regs_good == 0)
+                {
+                  break;
+                }
+                for(U64 slot_idx = 0; slot_idx < slot_count; slot_idx += 1)
+                {
+                  d_macho_compact_unwind_arm64_write_reg_slot(regs, &slots[slot_idx], saved_values[slot_idx]);
+                  uwnd_reg_mark_valid(Arch_arm64, caller_valid, slots[slot_idx].reg_code, 8);
+                }
+                regs->fp = caller_fp;
+                uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_x29, 0);
+                regs->lr = caller_lr;
+                regs->sp = frame_fp + 16;
+                regs->pc = caller_lr;
+                is_good = 1;
+              }
+            }
+          }
+        }break;
+      }
+    }
+  }
+
+  if(is_good && !is_stale)
+  {
+    uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_pc, 0);
+    uwnd_reg_mark_valid(Arch_arm64, caller_valid, ARM64_RegCode_sp, 0);
+    MemoryCopy(reg_valid, caller_valid, sizeof(*regs));
+  }
+  if(!is_good && !is_stale)
+  {
+    D_UnwindStepResult fallback_result = d_unwind_step__frame_pointer_arm64(process_handle, regs, reg_valid, endt_us);
+    is_good = !(fallback_result.flags & D_UnwindFlag_Error);
+    is_stale = !!(fallback_result.flags & D_UnwindFlag_Stale);
+  }
+
+  scratch_end(scratch);
+
+  D_UnwindStepResult result = {0};
+  if(!is_good) {result.flags |= D_UnwindFlag_Error;}
+  if(is_stale) {result.flags |= D_UnwindFlag_Stale;}
   return result;
 }
 
@@ -2294,6 +3211,9 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
   void *regs_block = d_cached_reg_block_from_thread(scratch.arena, thread);
   B32 regs_block_good = (arch != Arch_Null && regs_block != 0);
   void *regs_block_restore = push_array(scratch.arena, U8, arch_reg_block_size);
+  U8 *reg_valid = push_array(scratch.arena, U8, arch_reg_block_size);
+  U8 *reg_valid_restore = push_array(scratch.arena, U8, arch_reg_block_size);
+  MemorySet(reg_valid, 1, arch_reg_block_size);
   
   //////////////////////////////
   //- rjf: set up empty memory map (will be lazily filled out via unwinding)
@@ -2306,12 +3226,16 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
   D_UnwindFrameNode *first_frame_node = 0;
   D_UnwindFrameNode *last_frame_node = 0;
   U64 frame_node_count = 0;
+  B32 pc_is_return_address = 0;
   if(regs_block_good)
   {
     D_UnwindFrameNode *frame_node = push_array(scratch.arena, D_UnwindFrameNode, 1);
     D_UnwindFrame *f = &frame_node->v;
+    f->lookup_vaddr = arch_ip_from_reg_block(arch_info, regs_block);
     f->regs = push_array_no_zero(arena, U8, arch_reg_block_size);
     MemoryCopy(f->regs, regs_block, arch_reg_block_size);
+    f->reg_valid = push_array_no_zero(arena, U8, arch_reg_block_size);
+    MemoryCopy(f->reg_valid, reg_valid, arch_reg_block_size);
     DLLPushBack(first_frame_node, last_frame_node, frame_node);
     frame_node_count += 1;
   }
@@ -2322,9 +3246,10 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
   if(regs_block_good)
   {
     unwind.flags = 0;
-    for(;!unwind.flags;)
+    for(;!unwind.flags && frame_node_count < 256;)
     {
       U64 start_ip = arch_ip_from_reg_block(arch_info, regs_block);
+      U64 lookup_pc = uwnd_lookup_vaddr_from_pc(arch, start_ip, pc_is_return_address);
       U64 start_sp = arch_sp_from_reg_block(arch_info, regs_block);
       
       //- rjf: cancel on zero rip (except the top frame)
@@ -2337,10 +3262,10 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       Access *access = access_open();
       
       //- rjf: ip -> module / unpack
-      D_Entity *module_entity = d_module_from_process_vaddr(process_entity, start_ip);
+      D_Entity *module_entity = d_module_from_process_vaddr(process_entity, lookup_pc);
       D_ModuleInfo *module_info = d_info_from_module(access, module_entity->handle);
       UWND_Unwinder unwinder = module_info->unwinder;
-      UWND_ModuleInfo unwinder_module_info = {module_entity->vaddr_range.min, module_info->unwind_info};
+      UWND_ModuleInfo unwinder_module_info = {module_entity->vaddr_range.min, module_info->unwind_info, process_entity->os};
       
       //- rjf: thread * module -> tls vaddr
       U64 tls_vaddr = 0;
@@ -2375,81 +3300,191 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       
       //- rjf: do one unwind step
       B32 step_is_good = 0;
-      for(;!unwind.flags && !step_is_good;)
+      B32 caller_is_interrupted = 0;
+      B32 stop_after_step = 0;
+      for(;!unwind.flags && !step_is_good && !stop_after_step;)
       {
         // rjf: remember registers pre-step
         MemoryCopy(regs_block_restore, regs_block, arch_reg_block_size);
+        MemoryCopy(reg_valid_restore, reg_valid, arch_reg_block_size);
         
-        // rjf: try step
+        // Try Mach-O compact unwind first on macOS x64/arm64, then fall
+        // back to the generic unwinder path.
         U64 cfa = 0;
-        UWND_StepResult step = uwnd_step(unwinder, arch, &memory_map, &unwinder_module_info, tls_vaddr, regs_block, &cfa);
-        
-        // rjf: if the step failed -> restore original register values
-        if(step.status != UWND_StepStatus_Good)
+        UWND_Unwinder step_unwinder = unwinder;
+        UWND_ModuleInfo step_unwinder_module_info = unwinder_module_info;
+        EH_UWND_ModuleUnwindInfo compact_dwarf_unwind_info = {0};
+        if(process_entity->os == OperatingSystem_Mac &&
+           arch == Arch_x64 &&
+           module_info->macho_unwind_info_data.size != 0)
         {
-          MemoryCopy(regs_block, regs_block_restore, arch_reg_block_size);
+          X64_RegBlock *regs_x64 = regs_block;
+          MachO_UnwindInfoLookupResult lookup = {0};
+          B32 compact_is_stale = 0;
+          B32 compact_lookup_good = macho_unwind_info_lookup(module_info->macho_unwind_info_data, lookup_pc - module_entity->vaddr_range.min, &lookup);
+          B32 compact_dwarf = (compact_lookup_good &&
+                               (lookup.encoding & MACHO_UNWIND_X64_MODE_MASK) == MACHO_UNWIND_X64_MODE_DWARF);
+          B32 compact_supported = compact_lookup_good && d_macho_compact_unwind_x64_mode_is_supported(lookup.encoding);
+          B32 compact_cfa_good = compact_supported && d_macho_compact_unwind_x64_cfa_from_encoding(process_entity->handle, module_entity->vaddr_range.min, &lookup, regs_x64, &compact_is_stale, endt_us, &cfa);
+          if(compact_is_stale)
+          {
+            unwind.flags |= D_UnwindFlag_Stale;
+          }
+          else if(compact_dwarf)
+          {
+            EH_UWND_ModuleUnwindInfo *eh_unwind_info = (module_info->unwinder == UWND_Unwinder_EHFrame ? (EH_UWND_ModuleUnwindInfo *)module_info->unwind_info : 0);
+            if(eh_unwind_info != 0 && eh_unwind_info->eh_frame_vaddr != 0)
+            {
+              compact_dwarf_unwind_info = *eh_unwind_info;
+              compact_dwarf_unwind_info.override_fde_vaddr = eh_unwind_info->eh_frame_vaddr + (lookup.encoding & MACHO_UNWIND_X64_DWARF_SECTION_OFFSET);
+              step_unwinder = UWND_Unwinder_EHFrame;
+              step_unwinder_module_info.unwind_info = &compact_dwarf_unwind_info;
+            }
+          }
+          else if(compact_lookup_good &&
+                  compact_supported &&
+                  compact_cfa_good)
+          {
+            D_UnwindStepResult step = d_unwind_step__macho_x64(process_entity->handle, module_entity->handle, module_entity->vaddr_range.min, lookup_pc, regs_x64, reg_valid, endt_us);
+            if(step.flags == 0)
+            {
+              last_frame_node->v.cfa = cfa;
+              step_is_good = 1;
+            }
+            else if(step.flags & D_UnwindFlag_Stale)
+            {
+              unwind.flags |= D_UnwindFlag_Stale;
+            }
+            else
+            {
+              MemoryCopy(regs_block, regs_block_restore, arch_reg_block_size);
+              MemoryCopy(reg_valid, reg_valid_restore, arch_reg_block_size);
+            }
+          }
         }
-        
-        // rjf: if we failed to read memory, read that memory, and add to memory map.
-        //
-        // first, we try to read that memory, but rounded up/down to 4k boundaries. if that fails,
-        // we just fall back to doing a tiny read.
-        //
-        // this is a bit aggressive, e.g. we read a whole 4k chunk even if we just touch a small
-        // # of bytes in that chunk, but this is likely more optimal on average, and it avoids
-        // tons of roundtrips, which matters especially when doing remote debugging.
-        //
-        // if it can't be read at all, the unwind fails.
-        //
-        if(step.status == UWND_StepStatus_FailedMemoryRead)
+        else if(process_entity->os == OperatingSystem_Mac &&
+                arch == Arch_arm64 &&
+                module_info->macho_unwind_info_data.size != 0)
         {
-          // rjf: try reading the 4K-granularity chunks containing this read.
-          B32 read_good = 0;
+          ARM64_RegBlock *regs_arm64 = regs_block;
+          MachO_UnwindInfoLookupResult lookup = {0};
+          U64 pc_voff = lookup_pc - module_entity->vaddr_range.min;
+          B32 compact_lookup_good = macho_unwind_info_lookup(module_info->macho_unwind_info_data, pc_voff, &lookup);
+          Rng1U64 function_voff_range = d_macho_function_start_voff_range_from_module_voff(module_entity->handle, pc_voff);
+          B32 compact_dwarf = (compact_lookup_good &&
+                               (lookup.encoding & MACHO_UNWIND_ARM64_MODE_MASK) == MACHO_UNWIND_ARM64_MODE_DWARF);
+          B32 compact_supported = compact_lookup_good && d_macho_compact_unwind_arm64_mode_is_supported(lookup.encoding);
+          B32 compact_cfa_good = compact_supported && d_macho_compact_unwind_arm64_cfa_from_encoding(&lookup, regs_arm64, &cfa);
+          B32 compact_body = pc_is_return_address;
+          B32 instruction_row = 0, instruction_stale = 0;
+          if(!pc_is_return_address && compact_supported &&
+             function_voff_range.max > function_voff_range.min)
           {
-            Rng1U64 missed_read_vaddr_range_rounded = r1u64(AlignDownPow2(step.missed_read_vaddr_range.min, KB(4)),
-                                                            AlignPow2(step.missed_read_vaddr_range.max, KB(4)));
-            U64 size_desired = dim_1u64(missed_read_vaddr_range_rounded);
-            U8 *data = push_array(scratch.arena, U8, size_desired);
-            U64 size = d_process_read(process_entity->handle, missed_read_vaddr_range_rounded, data);
-            if(size == size_desired)
+            Rng1U64 function = r1u64(module_entity->vaddr_range.min + function_voff_range.min,
+                                    module_entity->vaddr_range.min + Min(function_voff_range.max, lookup.voff_range.max));
+            instruction_row = d_unwind_arm64_epilogue(process_entity->handle, function, regs_arm64, reg_valid, endt_us, &instruction_stale, &cfa);
+            if(!instruction_row && !instruction_stale)
             {
-              memory_map_push(scratch.arena, &memory_map, missed_read_vaddr_range_rounded, data);
-              read_good = 1;
+              instruction_row = d_unwind_arm64_prefix(process_entity->handle, function, &lookup, regs_arm64, reg_valid, endt_us, &instruction_stale, &compact_body, &cfa);
+            }
+          }
+          if(instruction_stale)
+          {
+            unwind.flags |= D_UnwindFlag_Stale;
+          }
+          else if(instruction_row)
+          {
+            last_frame_node->v.cfa = cfa;
+            step_is_good = 1;
+          }
+          else if(compact_dwarf)
+          {
+            EH_UWND_ModuleUnwindInfo *eh_unwind_info = (module_info->unwinder == UWND_Unwinder_EHFrame ? (EH_UWND_ModuleUnwindInfo *)module_info->unwind_info : 0);
+            if(eh_unwind_info != 0 && eh_unwind_info->eh_frame_vaddr != 0)
+            {
+              compact_dwarf_unwind_info = *eh_unwind_info;
+              compact_dwarf_unwind_info.override_fde_vaddr = eh_unwind_info->eh_frame_vaddr + (lookup.encoding & MACHO_UNWIND_ARM64_DWARF_SECTION_OFFSET);
+              step_unwinder = UWND_Unwinder_EHFrame;
+              step_unwinder_module_info.unwind_info = &compact_dwarf_unwind_info;
+            }
+          }
+          else if(compact_body && ((compact_lookup_good &&
+                   compact_supported &&
+                   compact_cfa_good) ||
+                  d_unwind_arm64_cfa_from_frame_pointer(regs_arm64, &cfa)))
+          {
+            D_UnwindStepResult step = d_unwind_step__macho_arm64(process_entity->handle, module_entity->handle, module_entity->vaddr_range.min, lookup_pc, regs_arm64, reg_valid, endt_us);
+            if(step.flags == 0)
+            {
+              last_frame_node->v.cfa = cfa;
+              step_is_good = 1;
+              U64 new_ip = uwnd_lookup_vaddr_from_pc(arch, arch_ip_from_reg_block(arch_info, regs_block), 1);
+              D_Entity *new_module_entity = d_module_from_process_vaddr(process_entity, new_ip);
+              stop_after_step = (new_ip != 0 && new_module_entity != module_entity);
+            }
+            else if(step.flags & D_UnwindFlag_Stale)
+            {
+              unwind.flags |= D_UnwindFlag_Stale;
+            }
+            else
+            {
+              MemoryCopy(regs_block, regs_block_restore, arch_reg_block_size);
+              MemoryCopy(reg_valid, reg_valid_restore, arch_reg_block_size);
+            }
+          }
+        }
+        if(!unwind.flags && !step_is_good)
+        {
+          // rjf: try step
+          UWND_StepResult step = uwnd_step(step_unwinder, arch, &memory_map, &step_unwinder_module_info, tls_vaddr, lookup_pc, regs_block, reg_valid, &cfa);
+          // rjf: if the step failed -> restore original register values
+          if(step.status != UWND_StepStatus_Good)
+          {
+            MemoryCopy(regs_block, regs_block_restore, arch_reg_block_size);
+            MemoryCopy(reg_valid, reg_valid_restore, arch_reg_block_size);
+          }
+          
+          // rjf: if we failed to read memory, try to read that memory, equip to memory map.
+          // if it is stale and we run out of time, we will need to mark the whole unwind as
+          // stale. if it can't be read, the unwind fails.
+          if(step.status == UWND_StepStatus_FailedMemoryRead)
+          {
+            D_ProcessMemorySlice slice = d_process_memory_slice_from_vaddr_range(scratch.arena, process_entity->handle, step.missed_read_vaddr_range, 1, 0);
+            String8 data = slice.data;
+            if(slice.stale)
+            {
+              unwind.flags |= D_UnwindFlag_Stale;
+            }
+            else if(slice.any_byte_bad || data.size < dim_1u64(step.missed_read_vaddr_range))
+            {
+              unwind.flags |= D_UnwindFlag_Error;
+            }
+            else
+            {
+              memory_map_push(scratch.arena, &memory_map, step.missed_read_vaddr_range, data.str);
             }
           }
           
-          // rjf: if read still isn't good, try just reading the part we need.
-          if(!read_good)
+          // A terminal row preserves the frames already recovered.
+          else if(step.status == UWND_StepStatus_EndOfStack)
           {
-            U64 size_desired = dim_1u64(step.missed_read_vaddr_range);
-            U8 *data = push_array(scratch.arena, U8, size_desired);
-            U64 size = d_process_read(process_entity->handle, step.missed_read_vaddr_range, data);
-            if(size == size_desired)
-            {
-              memory_map_push(scratch.arena, &memory_map, step.missed_read_vaddr_range, data);
-              read_good = 1;
-            }
+            stop_after_step = 1;
           }
-          
-          // rjf: if read still isn't good, we failed.
-          if(!read_good)
+
+          // rjf: if the step itself failed, we just fail out.
+          else if(step.status == UWND_StepStatus_Error)
           {
             unwind.flags |= D_UnwindFlag_Error;
           }
-        }
-        
-        // rjf: if the step itself failed, we just fail out.
-        else if(step.status == UWND_StepStatus_Error)
-        {
-          unwind.flags |= D_UnwindFlag_Error;
-        }
-        
-        // rjf: if the step worked, we're good. equip this step's CFA to the previously added frame,
-        // then exit the step loop.
-        else if(step.status == UWND_StepStatus_Good)
-        {
-          last_frame_node->v.cfa = cfa;
-          step_is_good = 1;
+          
+          // rjf: if the step worked, we're good. equip this step's CFA to the previously added frame,
+          // then exit the step loop.
+          else if(step.status == UWND_StepStatus_Good)
+          {
+            caller_is_interrupted = step.is_interrupted;
+            last_frame_node->v.cfa = cfa;
+            step_is_good = 1;
+          }
         }
       }
       
@@ -2465,8 +3500,12 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       {
         D_UnwindFrameNode *frame_node = push_array(scratch.arena, D_UnwindFrameNode, 1);
         D_UnwindFrame *f = &frame_node->v;
+        pc_is_return_address = !caller_is_interrupted;
+        f->lookup_vaddr = uwnd_lookup_vaddr_from_pc(arch, arch_ip_from_reg_block(arch_info, regs_block), pc_is_return_address);
         f->regs = push_array_no_zero(arena, U8, arch_reg_block_size);
         MemoryCopy(f->regs, regs_block, arch_reg_block_size);
+        f->reg_valid = push_array_no_zero(arena, U8, arch_reg_block_size);
+        MemoryCopy(f->reg_valid, reg_valid, arch_reg_block_size);
         DLLPushBack(first_frame_node, last_frame_node, frame_node);
         frame_node_count += 1;
       }
@@ -2475,7 +3514,7 @@ d_unwind_from_thread(Arena *arena, D_Handle thread, U64 endt_us)
       access_close(access);
       
       //- rjf: exit if we made no progress on the unwind
-      if(!step_made_progress)
+      if(stop_after_step || !step_made_progress)
       {
         break;
       }
@@ -2537,7 +3576,7 @@ d_call_stack_from_unwind(Arena *arena, D_Entity *process, D_Unwind *base_unwind)
       // rjf: unpack
       ARCH_Info *arch_info = arch_info_from_arch(arch);
       D_UnwindFrame *src = &base_unwind->frames.v[base_frame_idx];
-      U64 rip_vaddr = arch_ip_from_reg_block(arch_info, src->regs);
+      U64 rip_vaddr = src->lookup_vaddr;
       D_Entity *module = d_module_from_process_vaddr(process, rip_vaddr);
       U64 rip_voff = d_voff_from_vaddr(module, rip_vaddr);
       DI_Key dbgi_key = d_dbgi_key_from_module(module);
@@ -2548,9 +3587,9 @@ d_call_stack_from_unwind(Arena *arena, D_Entity *process, D_Unwind *base_unwind)
       FrameNode *first_inline_frame = 0;
       FrameNode *last_inline_frame = 0;
       U64 inline_frame_count = 0;
-      for(RDI_Scope *s = scope;
+      for(RDI_Scope *s = rdi_inline_scope_from_scope(rdi, scope);
           s->inline_site_idx != 0;
-          s = rdi_element_from_name_idx(rdi, Scopes, s->parent_scope_idx))
+          s = rdi_inline_scope_from_scope(rdi, rdi_parent_from_scope(rdi, s)))
       {
         FrameNode *dst_inline = push_array(scratch.arena, FrameNode, 1);
         if(first_inline_frame == 0)
@@ -2561,7 +3600,9 @@ d_call_stack_from_unwind(Arena *arena, D_Entity *process, D_Unwind *base_unwind)
         SLLQueuePush(first_frame, last_frame, dst_inline);
         dst_inline->v.unwind_count = base_frame_idx;
         dst_inline->v.regs         = src->regs;
+        dst_inline->v.reg_valid    = src->reg_valid;
         dst_inline->v.cfa          = src->cfa;
+        dst_inline->v.lookup_vaddr = src->lookup_vaddr;
         frame_count += 1;
         inline_frame_count += 1;
       }
@@ -2571,7 +3612,9 @@ d_call_stack_from_unwind(Arena *arena, D_Entity *process, D_Unwind *base_unwind)
       SLLQueuePush(first_frame, last_frame, dst_base);
       dst_base->v.unwind_count = base_frame_idx;
       dst_base->v.regs         = src->regs;
+      dst_base->v.reg_valid    = src->reg_valid;
       dst_base->v.cfa          = src->cfa;
+      dst_base->v.lookup_vaddr = src->lookup_vaddr;
       frame_count += 1;
       
       // rjf: hook up inline frames to point to concrete frame, and to account for inline depth
@@ -2933,6 +3976,7 @@ d_ctrl_thread__entry_point(void *p)
           case D_MsgKind_Detach:            {d_ctrl_thread__detach              (ctrl_ctx, msg);}break;
           case D_MsgKind_Run:               {d_ctrl_thread__run                 (ctrl_ctx, msg);}break;
           case D_MsgKind_SingleStep:        {d_ctrl_thread__single_step         (ctrl_ctx, msg);}break;
+          case D_MsgKind_ResolvePlatformTLS:{d_ctrl_thread__resolve_platform_tls(ctrl_ctx, msg);}break;
           
           //- rjf: configuration
           case D_MsgKind_SetUserEntryPoints:
@@ -2951,7 +3995,7 @@ d_ctrl_thread__entry_point(void *p)
             if(module != &d_entity_nil)
             {
               D_Entity *debug_info_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
-              DI_Key old_dbgi_key = di_key_from_path_timestamp(debug_info_path->string, debug_info_path->timestamp);
+              DI_Key old_dbgi_key = d_dbgi_key_from_debug_info_path(debug_info_path);
               di_close(old_dbgi_key, 0);
               MutexScopeW(d_ctrl_state->ctrl_thread_entity_ctx_rw_mutex)
               {
@@ -2960,6 +4004,7 @@ d_ctrl_thread__entry_point(void *p)
               U64 new_dbgi_timestamp = properties_from_file_path(path).modified;
               debug_info_path->timestamp = new_dbgi_timestamp;
               DI_Key new_dbgi_key = di_key_from_path_timestamp(debug_info_path->string, new_dbgi_timestamp);
+              debug_info_path->dbg_info_key = new_dbgi_key;
               di_open(new_dbgi_key);
               D_EventList evts = {0};
               D_Event *evt = d_event_list_push(scratch.arena, &evts);
@@ -2967,6 +4012,7 @@ d_ctrl_thread__entry_point(void *p)
               evt->entity     = msg->entity;
               evt->string     = path;
               evt->timestamp  = new_dbgi_timestamp;
+              evt->dbg_info_key = new_dbgi_key;
               d_c2u_push_events(&evts);
             }
           }break;
@@ -3041,47 +4087,26 @@ d_ctrl_thread__append_resolved_module_user_bp_traps(Arena *arena, D_EvalScope *e
       // rjf: unpack & normalize
       TxtPt pt = bp->pt;
       String8 filename = bp->file_path;
-      String8 filename_normalized = str8_copy(scratch.arena, filename);
-      for(U64 idx = 0; idx < filename_normalized.size; idx += 1)
-      {
-        filename_normalized.str[idx] = lower_from_char(filename_normalized.str[idx]);
-        filename_normalized.str[idx] = correct_slash_from_char(filename_normalized.str[idx]);
-      }
       
       // rjf: gather filename candidates - the path passed down by the frontend *may*
       // exactly match what the debug info stores, but it may be absolute whereas our
       // debug info stores relative paths. so we'll try both.
       String8 filename_candidates[] =
       {
-        filename_normalized,
-        path_relative_dst_from_absolute_dst_src(scratch.arena, filename_normalized, str8_chop_last_slash(dbgi_path)),
-        path_relative_dst_from_absolute_dst_src(scratch.arena, filename_normalized, str8_chop_last_slash(module_path)),
+        filename,
+        path_relative_dst_from_absolute_dst_src(scratch.arena, filename, str8_chop_last_slash(dbgi_path)),
+        path_relative_dst_from_absolute_dst_src(scratch.arena, filename, str8_chop_last_slash(module_path)),
       };
       
       // rjf: filename -> src_id
       U32 src_id = 0;
       {
-        RDI_NameMap *mapptr = rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_NormalSourcePaths);
-        if(mapptr != 0)
+        for EachElement(idx, filename_candidates)
         {
-          RDI_ParsedNameMap map = {0};
-          rdi_parsed_from_name_map(rdi, mapptr, &map);
-          for EachElement(idx, filename_candidates)
+          src_id = rdi_source_file_idx_from_path(rdi, filename_candidates[idx]);
+          if(src_id != 0)
           {
-            RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &map, filename_candidates[idx].str, filename_candidates[idx].size);
-            if(node != 0)
-            {
-              U32 id_count = 0;
-              U32 *ids = rdi_matches_from_map_node(rdi, node, &id_count);
-              if(id_count > 0)
-              {
-                src_id = ids[0];
-              }
-            }
-            if(src_id != 0)
-            {
-              break;
-            }
+            break;
           }
         }
       }
@@ -3943,16 +4968,10 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
         }
       }
       
-      // rjf: was this process launched by us? -> tick the 'launch' counter down
-      if(msg_id != 0)
+      // An attach or launch can finish without custom entry points or a message ID.
       {
         D_ServerState *ss = d_server_state_from_id(server_id);
-        ss->launch_or_attach_counter -= 1;
-      }
-      
-      // rjf: count this process
-      {
-        D_ServerState *ss = d_server_state_from_id(server_id);
+        if(ss->launch_or_attach_counter > 0) {ss->launch_or_attach_counter -= 1;}
         ss->process_counter += 1;
       }
       
@@ -3992,19 +5011,218 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       D_Handle module_handle = d_handle_from_dmn(server_id, event->module);
       String8 module_path = path_normalized_from_string(scratch2.arena, event->string);
       U64 exe_timestamp = properties_from_file_path(module_path).modified;
+      Arch macho_arch = Arch_Null;
+      Guid macho_guid = {0};
       DMN_ModuleInfo *module_info = event->module_info;
       U64 base_vaddr = event->address;
       
       //- rjf: allocate / set up basic per-module info
       Arena *arena = arena_alloc();
+      String8 macho_unwind_info_data = {0};
+      U64Array macho_function_start_voffs = {0};
+      MachO_CodeSymbolArray code_symbols = {0};
+      EH_UWND_ModuleUnwindInfo *synthesized_eh_unwind_info = 0;
+      DMN_ModuleInfo synthesized_module_info = {0};
+      B32 is_macho_module = 0;
+      if(module_info == 0 || module_info == &dmn_module_info_nil)
+      {
+        module_info = &synthesized_module_info;
+        module_info->module_path = str8_copy(arena, module_path);
+        module_info->debug_info_path = str8_copy(arena, module_path);
+        module_info->vsize = event->size;
+        U32 magic = 0;
+        if(d_process_read_struct(process_handle, base_vaddr, &magic) == sizeof(magic) &&
+           macho_magic_is_supported(magic))
+        {
+          is_macho_module = 1;
+          module_info->debug_info_path = str8_zero();
+          U64 header_size = macho_header_size_from_magic(magic);
+          MachO_Header64 header = {0};
+          if(header_size != 0 &&
+             d_process_read(process_handle, r1u64(base_vaddr, base_vaddr + header_size), &header) == header_size &&
+             header.load_commands_size < MB(16))
+          {
+            U64 data_size = header_size + header.load_commands_size;
+            U8 *data_bytes = push_array(scratch2.arena, U8, data_size);
+            if(d_process_read(process_handle, r1u64(base_vaddr, base_vaddr + data_size), data_bytes) == data_size)
+            {
+              String8 data = str8(data_bytes, data_size);
+              MachO_Bin bin = macho_runtime_bin_from_data(scratch2.arena, data);
+              Arch arch = macho_runtime_arch_from_cpu_type(bin.header.cpu_type);
+              macho_arch = arch;
+              macho_guid = macho_runtime_guid_from_uuid(macho_uuid_from_bin(data, &bin));
+              U64 file_base_vaddr = macho_base_vaddr_from_bin(data, &bin);
+              U64 slide = base_vaddr - file_base_vaddr;
+              // Read the loaded image's tables so architecture, image identity
+              // and lifetime match the module, including images not on disk.
+              Rng1U64 symbols_range = {0}, strings_range = {0};
+              if(macho_symbol_table_vranges(data, &bin, slide, &symbols_range, &strings_range) &&
+                 dim_1u64(symbols_range) <= MB(16) && dim_1u64(strings_range) <= MB(64))
+              {
+                String8 symbols = d_data_from_process_vaddr_range(scratch2.arena, process_handle, symbols_range, 0);
+                String8 strings = d_data_from_process_vaddr_range(scratch2.arena, process_handle, strings_range, 0);
+                if(symbols.size == dim_1u64(symbols_range) && strings.size == dim_1u64(strings_range))
+                {
+                  code_symbols = macho_code_symbols(arena, data, &bin, symbols, strings);
+                }
+              }
+              // Large shared-cache string pools exceed the read limit above.
+              // This fallback needs an on-disk image matching the UUID and CPU;
+              // it cannot recover symbols for cache-only images.
+              if(code_symbols.count == 0)
+              {
+                FileProperties props = properties_from_file_path(module_path);
+                if(props.size != 0 && props.size <= MB(64))
+                {
+                  String8 file_data = data_from_file_path(scratch2.arena, module_path);
+                  code_symbols = macho_code_symbols_from_matching_file(arena, file_data, &bin.header, macho_uuid_from_bin(data, &bin));
+                }
+              }
+              U64 text_vaddr = 0;
+              Rng1U64 eh_frame_vrange = {0};
+              Rng1U64 unwind_info_vrange = {0};
+              Rng1U64 function_starts_vrange = {0};
+              macho_linkedit_data_vrange_from_bin(data, &bin, MACHO_LC_FUNCTION_STARTS, slide, &function_starts_vrange);
+              module_info->arch = arch;
+              MachO_UUID loaded_uuid = macho_uuid_from_bin(data, &bin);
+              File image_file = file_open(AccessFlag_Read|AccessFlag_ShareRead, module_path);
+              if(macho_file_matches_image(image_file, arch, loaded_uuid))
+              {
+                module_info->debug_info_path = str8_copy(arena, module_path);
+              }
+              file_close(image_file);
+              String8 dsym_path = macho_dsym_path_from_executable_path(scratch2.arena, module_path);
+              FileProperties dsym_props = properties_from_file_path(dsym_path);
+              if(dsym_props.modified != 0 && dsym_props.size != 0)
+              {
+                File dsym_file = file_open(AccessFlag_Read|AccessFlag_ShareRead, dsym_path);
+                if(macho_file_matches_image(dsym_file, arch, loaded_uuid))
+                {
+                  module_info->debug_info_path = str8_copy(arena, dsym_path);
+                }
+                else
+                {
+                  log_infof("Ignoring companion dSYM %S: UUID or architecture does not match loaded image %S\n", dsym_path, module_path);
+                }
+                file_close(dsym_file);
+              }
+              for EachIndex(idx, bin.load_commands.count)
+              {
+                MachO_LoadCommandInfo *info = &bin.load_commands.v[idx];
+                if(info->cmd == MACHO_LC_MAIN && info->offset + sizeof(MachO_EntryPointCommand) <= data.size)
+                {
+                  MachO_EntryPointCommand command = {0};
+                  str8_deserial_read_struct(data, info->offset, &command);
+                  for EachIndex(seg_idx, bin.load_commands.count)
+                  {
+                    MachO_LoadCommandInfo *seg_info = &bin.load_commands.v[seg_idx];
+                    if(seg_info->cmd == MACHO_LC_SEGMENT_64 && seg_info->offset + sizeof(MachO_SegmentCommand64) <= data.size)
+                    {
+                      MachO_SegmentCommand64 segment = {0};
+                      str8_deserial_read_struct(data, seg_info->offset, &segment);
+                      Rng1U64 segment_file_range = r1u64(segment.fileoff, segment.fileoff + segment.filesize);
+                      if(contains_1u64(segment_file_range, command.entryoff))
+                      {
+                        module_info->entry_point_voff = (segment.vmaddr + command.entryoff - segment.fileoff) - file_base_vaddr;
+                        break;
+                      }
+                    }
+                  }
+                }
+                else if(info->cmd == MACHO_LC_SEGMENT_64 && info->offset + sizeof(MachO_SegmentCommand64) <= data.size)
+                {
+                  MachO_SegmentCommand64 segment = {0};
+                  str8_deserial_read_struct(data, info->offset, &segment);
+                  String8 segment_name = macho_string_from_fixed_name(segment.segment_name, sizeof(segment.segment_name));
+                  if(str8_match(segment_name, str8_lit("__TEXT"), 0))
+                  {
+                    text_vaddr = slide + segment.vmaddr;
+                  }
+                  U64 section_array_off = info->offset + sizeof(segment);
+                  U64 section_array_opl = section_array_off + (U64)segment.section_count*sizeof(MachO_Section64);
+                  if(section_array_opl <= info->offset + info->cmd_size && section_array_opl <= data.size)
+                  {
+                    for(U64 section_idx = 0; section_idx < segment.section_count; section_idx += 1)
+                    {
+                      MachO_Section64 section = {0};
+                      str8_deserial_read_struct(data, section_array_off + section_idx*sizeof(section), &section);
+                      String8 section_name = macho_string_from_fixed_name(section.section_name, sizeof(section.section_name));
+                      String8 section_segment_name = macho_string_from_fixed_name(section.segment_name, sizeof(section.segment_name));
+                      if(str8_match(section_name, str8_lit("__eh_frame"), 0) &&
+                         str8_match(section_segment_name, str8_lit("__TEXT"), 0) &&
+                         section.size != 0)
+                      {
+                        eh_frame_vrange = r1u64(slide + section.addr, slide + section.addr + section.size);
+                      }
+                      else if(str8_match(section_name, str8_lit("__unwind_info"), 0) &&
+                              str8_match(section_segment_name, str8_lit("__TEXT"), 0) &&
+                              section.size != 0)
+                      {
+                        unwind_info_vrange = r1u64(slide + section.addr, slide + section.addr + section.size);
+                      }
+                    }
+                  }
+                }
+              }
+              if(unwind_info_vrange.max > unwind_info_vrange.min)
+              {
+                macho_unwind_info_data = d_data_from_process_vaddr_range(arena, process_handle, unwind_info_vrange, 0);
+              }
+              if(function_starts_vrange.max > function_starts_vrange.min)
+              {
+                String8 function_starts_data = d_data_from_process_vaddr_range(arena, process_handle, function_starts_vrange, 0);
+                if(function_starts_data.size == dim_1u64(function_starts_vrange))
+                {
+                  macho_function_start_voffs = macho_function_start_voffs_from_base_vaddr_data(arena, file_base_vaddr, text_vaddr - slide, function_starts_data);
+                }
+              }
+              if(eh_frame_vrange.max > eh_frame_vrange.min)
+              {
+                String8 eh_frame_data = d_data_from_process_vaddr_range(arena, process_handle, eh_frame_vrange, 0);
+                EH_PtrCtx eh_ptr_ctx = {0};
+                eh_ptr_ctx.pc_vaddr = eh_frame_vrange.min;
+                eh_ptr_ctx.text_vaddr = text_vaddr;
+                eh_ptr_ctx.data_vaddr = eh_frame_vrange.min;
+                eh_ptr_ctx.ptr_align = byte_size_from_arch(arch);
+                synthesized_eh_unwind_info = push_array(arena, EH_UWND_ModuleUnwindInfo, 1);
+                synthesized_eh_unwind_info->ptr_ctx = eh_ptr_ctx;
+                synthesized_eh_unwind_info->eh_frame_vaddr = eh_frame_vrange.min;
+                String8 eh_frame_hdr_data = d_eh_frame_hdr_from_eh_frame(arena, eh_frame_data, eh_frame_vrange.min, arch, &eh_ptr_ctx, 0);
+                if(eh_frame_hdr_data.size != 0)
+                {
+                  synthesized_eh_unwind_info->header = eh_parse_frame_hdr(eh_frame_hdr_data, byte_size_from_arch(arch), &synthesized_eh_unwind_info->ptr_ctx);
+                }
+              }
+            }
+            if(module_path.size != 0)
+            {
+              String8 file_data = data_from_file_path(scratch2.arena, module_path);
+              if(file_data.size != 0)
+              {
+                MachO_Bin file_bin = macho_runtime_bin_from_data(scratch2.arena, file_data);
+                if(macho_function_start_voffs.count == 0)
+                {
+                  macho_function_start_voffs = macho_function_start_voffs_from_data(arena, file_data, &file_bin);
+                }
+              }
+            }
+          }
+        }
+      }
       String8 raddbg_data = d_data_from_process_vaddr_range(arena, process_handle, shift_1u64(module_info->raddbg_info_voff_range, base_vaddr), 0);
       
       //- rjf: prepare unwind info
       UWND_Unwinder unwinder = UWND_Unwinder_Null;
       void *unwind_info_opaque = 0;
       {
+        if(synthesized_eh_unwind_info != 0)
+        {
+          unwinder = UWND_Unwinder_EHFrame;
+          unwind_info_opaque = synthesized_eh_unwind_info;
+        }
+        
         //- rjf: PE/x64 unwinder
-        if(dim_1u64(module_info->pe_intel_pdatas_vaddr_range) != 0)
+        else if(dim_1u64(module_info->pe_intel_pdatas_vaddr_range) != 0)
         {
           unwinder = UWND_Unwinder_PEx64;
           PE_X64_UWND_ModuleUnwindInfo *unwind_info = push_array(arena, PE_X64_UWND_ModuleUnwindInfo, 1);
@@ -4028,7 +5246,21 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
             String8 eh_frame_hdr_data = d_data_from_process_vaddr_range(arena, process_handle, module_info->eh_frame_header_vaddr_range, 0);
             unwind_info->ptr_ctx.pc_vaddr   = module_info->eh_frame_header_vaddr_range.min;
             unwind_info->ptr_ctx.data_vaddr = module_info->eh_frame_header_vaddr_range.min;
+            unwind_info->ptr_ctx.ptr_align  = byte_size_from_arch(module_info->arch);
             unwind_info->header = eh_parse_frame_hdr(eh_frame_hdr_data, byte_size_from_arch(module_info->arch), &unwind_info->ptr_ctx);
+            if(unwind_info->header.version == 1 &&
+               (unwind_info->header.fde_count_enc == EH_PtrEnc_Omit || unwind_info->header.table_enc == EH_PtrEnc_Omit) &&
+               unwind_info->header.eh_frame_ptr_enc != EH_PtrEnc_Omit &&
+               !(unwind_info->header.eh_frame_ptr_enc & EH_PtrEnc_Indirect))
+            {
+              U64 eh_frame_vaddr = unwind_info->header.eh_frame_ptr;
+              String8 synthesized_header = d_eh_frame_hdr_from_elf_process(arena, process_handle, base_vaddr, eh_frame_vaddr, module_info->arch, &unwind_info->ptr_ctx);
+              if(synthesized_header.size != 0)
+              {
+                unwind_info->eh_frame_vaddr = eh_frame_vaddr;
+                unwind_info->header = eh_parse_frame_hdr(synthesized_header, byte_size_from_arch(module_info->arch), &unwind_info->ptr_ctx);
+              }
+            }
           }
           unwind_info_opaque = unwind_info;
         }
@@ -4036,6 +5268,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       
       //- rjf: compute local symbol server cache path for this debug info
       String8 local_symbol_server_cache_path = smsv_local_debug_info_path_from_key(scratch2.arena, str8_skip_last_slash(module_info->debug_info_path), module_info->debug_info_guid, module_info->debug_info_age);
+      if(is_macho_module) {local_symbol_server_cache_path = str8_zero();}
       
       //- rjf: pick default initial debug info path
       String8 initial_debug_info_path = {0};
@@ -4055,6 +5288,7 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
         }
         
         // rjf: push heuristic-based debug info paths
+        if(!is_macho_module)
         {
           String8 exe_path = module_info->module_path;
           String8 exe_path_no_ext = str8_chop_last_dot(exe_path);
@@ -4106,6 +5340,9 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
         info.entry_point_voff             = module_info->entry_point_voff;
         info.unwinder                     = unwinder;
         info.unwind_info                  = unwind_info_opaque;
+        info.macho_unwind_info_data       = str8_copy(arena, macho_unwind_info_data);
+        info.macho_function_start_voffs   = macho_function_start_voffs;
+        info.macho_code_symbols           = code_symbols;
         info.local_debug_info_path        = initial_debug_info_path;
         info.dbg_name                     = str8_copy(arena, str8_skip_last_slash(module_info->debug_info_path));
         info.dbg_guid                     = module_info->debug_info_guid;
@@ -4129,8 +5366,8 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt1->rip_vaddr  = event->address;
       out_evt1->timestamp  = exe_timestamp;
       out_evt1->string     = str8_copy(scratch.arena, module_path);
-      out_evt1->tls_index  = event->module_info->tls_index;
-      out_evt1->tls_offset = event->module_info->tls_offset;
+      out_evt1->tls_index  = module_info->tls_index;
+      out_evt1->tls_offset = module_info->tls_offset;
       
       //- rjf: push initial debug info path set
       D_Event *out_evt2 = d_event_list_push(scratch.arena, &evts);
@@ -4143,7 +5380,8 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt2->string     = initial_debug_info_path;
       
       // rjf: open debug info
-      DI_Key initial_dbgi_key = di_key_from_path_timestamp(initial_debug_info_path, debug_info_timestamp);
+      DI_Key initial_dbgi_key = di_key_from_path_timestamp_identity(initial_debug_info_path, debug_info_timestamp, macho_arch, macho_guid);
+      out_evt2->dbg_info_key = initial_dbgi_key;
       di_open(initial_dbgi_key);
       scratch_end(scratch2);
     }break;
@@ -4160,6 +5398,8 @@ d_ctrl_thread__next_dmn_event(Arena *arena, DMN_CtrlCtx *ctrl_ctx, D_Msg *msg, D
       out_evt->kind       = D_EventKind_EndProc;
       out_evt->msg_id     = msg->msg_id;
       out_evt->entity     = d_handle_from_dmn(server_id, event->process);
+      out_evt->os_id      = d_entity_from_handle(out_evt->entity)->os_id;
+      out_evt->cause      = event->process_detached ? D_EventCause_Null : D_EventCause_Finished;
       out_evt->u64_code   = event->code;
     }break;
     
@@ -4401,6 +5641,8 @@ d_ctrl_thread__eval_scope_begin(Arena *arena, D_BreakpointList *user_bps, D_Enti
           
           //- rjf: try to obtain this module's RDI
           RDI_Parsed *rdi = di_rdi_from_key(scope->access, dbgi_key, 0, 0);
+          // Both queued and actively loading RDI need the required-info check.
+          B32 rdi_is_pending = (rdi == &rdi_parsed_nil || rdi == &di_rdi_parsed_nil_waiting);
           
           //- rjf: if this RDI is not yet ready => determine if we need to wait for it
           //
@@ -4411,7 +5653,7 @@ d_ctrl_thread__eval_scope_begin(Arena *arena, D_BreakpointList *user_bps, D_Enti
           {
             rdi_is_necessary = 0;
           }
-          else if(rdi == &rdi_parsed_nil) ProfScope("determine if RDI is necessary")
+          else if(rdi_is_pending) ProfScope("determine if RDI is necessary")
           {
             // rjf: find cached result
             U64 hash = d_hash_from_handle(mod->handle);
@@ -4486,7 +5728,7 @@ d_ctrl_thread__eval_scope_begin(Arena *arena, D_BreakpointList *user_bps, D_Enti
           }
           
           //- rjf: if this RDI is necessary, but we do not have it => wait for it forever
-          if(rdi == &rdi_parsed_nil && rdi_is_necessary) ProfScope("RDI is necessary -> wait")
+          if(rdi_is_pending && rdi_is_necessary) ProfScope("RDI is necessary -> wait")
           {
             rdi = di_rdi_from_key(scope->access, dbgi_key, 1, max_U64);
           }
@@ -4547,6 +5789,14 @@ d_ctrl_thread__eval_scope_begin(Arena *arena, D_BreakpointList *user_bps, D_Enti
     ctx->dbg_infos_count  = eval_dbg_infos_count;
     ctx->primary_dbg_info = eval_dbg_infos_primary;
     ctx->dbg_info_from_name_map = eval_dbg_info_from_name_map;
+    ctx->debug_info_match_endt_us = max_U64;
+    ctx->debug_info_match_scope = push_array(arena, DI_KeyArray, 1);
+    ctx->debug_info_match_scope->count = eval_dbg_infos_count;
+    ctx->debug_info_match_scope->v = push_array(arena, DI_Key, eval_dbg_infos_count);
+    for EachIndex(idx, eval_dbg_infos_count)
+    {
+      ctx->debug_info_match_scope->v[idx] = eval_dbg_infos[idx].dbgi_key;
+    }
     
     //- rjf: fill modules
     ctx->modules        = eval_modules;
@@ -4909,15 +6159,13 @@ d_ctrl_thread__launch(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   {
     for(String8Node *n = msg->entry_points.first; n != 0; n = n->next)
     {
-      {
-        String8 string = n->string;
-        D_Entity *entry = d_entity_alloc(entity_ctx_rw_store, entity_ctx_rw_store->ctx.root, D_EntityKind_EntryPoint, Arch_Null, d_handle_zero(), pid);
-        d_entity_equip_string(entity_ctx_rw_store, entry, string);
-      }
-      {
-        D_Entity *entry = d_entity_alloc(entity_ctx_rw_store, entity_ctx_rw_store->ctx.root, D_EntityKind_LaunchMsgID, Arch_Null, d_handle_zero(), pid);
-        entry->src_msg_id = msg->msg_id;
-      }
+      D_Entity *entry = d_entity_alloc(entity_ctx_rw_store, entity_ctx_rw_store->ctx.root, D_EntityKind_EntryPoint, Arch_Null, d_handle_zero(), pid);
+      d_entity_equip_string(entity_ctx_rw_store, entry, n->string);
+    }
+    if(pid != 0)
+    {
+      D_Entity *entry = d_entity_alloc(entity_ctx_rw_store, entity_ctx_rw_store->ctx.root, D_EntityKind_LaunchMsgID, Arch_Null, d_handle_zero(), pid);
+      entry->src_msg_id = msg->msg_id;
     }
   }
   
@@ -5181,6 +6429,15 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
             process_os = OperatingSystem_Windows;
           }break;
         }
+
+        // Reject dumps with unsupported or incomplete target information
+        if(process_arch == Arch_Null || process_os == OperatingSystem_Null || threads_count == 0)
+        {
+          stored = 0;
+          threads_count = 0;
+          thread_names_count = 0;
+          modules_count = 0;
+        }
         
         // rjf: create process handle
         d_ctrl_state->ctrl_thread_dump_handle_id_gen += 1;
@@ -5322,6 +6579,7 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   //////////////////////////////
   //- rjf: record process creation
   //
+  if(stored)
   {
     D_Event *evt = d_event_list_push(scratch.arena, &evts);
     evt->kind      = D_EventKind_NewProc;
@@ -5330,6 +6588,10 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
     evt->arch      = process_arch;
     evt->os        = process_os;
     evt->string    = path;
+  }
+  else
+  {
+    log_user_errorf("Could not open crash dump \"%S\": expected an x86 or x64 Windows Minidump.", path);
   }
   
   //////////////////////////////
@@ -5503,6 +6765,7 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       evt->entity     = module_handle;
       evt->parent     = process;
       evt->timestamp  = debug_info_timestamp;
+      evt->dbg_info_key = initial_dbgi_key;
       evt->string     = initial_debug_info_path;
     }
   }
@@ -5511,9 +6774,9 @@ d_ctrl_thread__open_crash_dump(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   {
     D_Event *event = d_event_list_push(scratch.arena, &evts);
     event->kind   = D_EventKind_Stopped;
-    event->cause  = D_EventCause_Finished;
+    event->cause  = stored ? D_EventCause_Finished : D_EventCause_Error;
     event->msg_id = msg->msg_id;
-    if(exception_thread_id != 0)
+    if(stored && exception_thread_id != 0)
     {
       D_Handle thread = {0};
       for EachIndex(idx, dump_threads_count)
@@ -5598,7 +6861,7 @@ d_ctrl_thread__kill(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
               done = 1;
             }break;
             case DMN_EventKind_Error:{done = 1; cause = D_EventCause_Error;}break;
-            case DMN_EventKind_Halt: {done = 1; cause = D_EventCause_InterruptedByHalt;}break;
+            case DMN_EventKind_Halt: {}break;
           }
         }
       }
@@ -5812,10 +7075,20 @@ d_ctrl_thread__detach(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       d_ctrl_thread__close_dump_process(msg->msg_id, msg->entity);
     }break;
   }
-  
+
   //- rjf: record stop
   {
     D_EventList evts = {0};
+#if OS_LINUX
+    if(detach_worked)
+    {
+      D_Event *end_event = d_event_list_push(scratch.arena, &evts);
+      end_event->kind   = D_EventKind_EndProc;
+      end_event->msg_id = msg->msg_id;
+      end_event->entity = msg->entity;
+      end_event->os_id = d_entity_from_handle(msg->entity)->os_id;
+    }
+#endif
     D_Event *event = d_event_list_push(scratch.arena, &evts);
     event->kind       = D_EventKind_Stopped;
     event->cause      = cause;
@@ -5912,6 +7185,80 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   log_infof("sp_check_value := 0x%I64x\n", sp_check_value);
   
   //////////////////////////////
+  //- claim pending software-breakpoint stops
+  //
+  // On Darwin, when multiple processes hit the same patched software breakpoint
+  // nearly together, the non-selected tracee may already be stopped just after
+  // the trap instruction when the first breakpoint is reported. Surface that
+  // pending stop before moving any thread for the next run.
+  if(stop_event == 0 && OperatingSystem_CURRENT == OperatingSystem_Mac)
+  {
+    for(D_Entity *machine = entity_ctx->root->first;
+        machine != &d_entity_nil && stop_event == 0;
+        machine = machine->next)
+    {
+      if(machine->kind != D_EntityKind_Server || machine->handle.server_id != D_ServerID_LocalHost) { continue; }
+      ServerTrapListNode *local = server_trap_list_slots[D_ServerID_LocalHost%server_trap_list_slots_count];
+      while(local && local->server_id != D_ServerID_LocalHost) {local = local->next;}
+      if(!local) {continue;}
+      for(D_Entity *process = machine->first;
+          process != &d_entity_nil && stop_event == 0;
+          process = process->next)
+      {
+        if(process->kind != D_EntityKind_Process) { continue; }
+        DMN_Handle process_dmn = d_dmn_from_handle(process->handle);
+        for(D_Entity *thread = process->first;
+            thread != &d_entity_nil && stop_event == 0;
+            thread = thread->next)
+        {
+          if(thread->kind != D_EntityKind_Thread ||
+             dmn_handle_match(d_dmn_from_handle(thread->handle), target_thread_dmn))
+          {
+            continue;
+          }
+          ARCH_Info *arch_info = arch_info_from_arch(thread->arch);
+          U64 rip = d_ip_from_thread(thread->handle);
+          U64 pc_offset = arch_software_breakpoint_pc_offset(OperatingSystem_CURRENT, thread->arch);
+          U64 breakpoint_vaddr = rip;
+          if(pc_offset <= breakpoint_vaddr)
+          {
+            breakpoint_vaddr -= pc_offset;
+          }
+          if(arch_info->trap_instruction.size != 0)
+          {
+            for(DMN_TrapChunkNode *n = local->joined_traps.first; n != 0 && stop_event == 0; n = n->next)
+            {
+              for(DMN_Trap *trap = n->v, *opl = n->v+n->count; trap < opl; trap += 1)
+              {
+                if(dmn_handle_match(trap->process, process_dmn) && trap->vaddr == breakpoint_vaddr)
+                {
+                  void *regs_block = push_array(scratch.arena, U8, arch_info->reg_block_size);
+                  if(d_thread_read_reg_block(thread->handle, regs_block))
+                  {
+                    arch_reg_block_write_ip(arch_info, regs_block, trap->vaddr);
+                    d_thread_write_reg_block(thread->handle, regs_block);
+                  }
+                  DMN_Event *event = push_array(scratch.arena, DMN_Event, 1);
+                  event->kind = DMN_EventKind_Breakpoint;
+                  event->process = process_dmn;
+                  event->thread = d_dmn_from_handle(thread->handle);
+                  event->arch = thread->arch;
+                  event->instruction_pointer = trap->vaddr;
+                  event->address = trap->vaddr;
+                  event->user_data = trap->id;
+                  stop_event = event;
+                  stop_cause = D_EventCause_UserBreakpoint;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  //////////////////////////////
   //- rjf: single step "stuck threads"
   //
   // "Stuck threads" are threads that are already on a User BP and would hit
@@ -5923,7 +7270,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
   // which may include features put on a trap net trap at the same address as
   // the user breakpoint.
   //
-  B32 target_thread_is_on_user_bp_and_trap_net_trap = 0;
+  U64 initial_target_overlap_vaddr = 0;
   if(stop_event == 0)
   {
     // rjf: gather stuck threads
@@ -5986,7 +7333,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
               
               if(is_on_user_bp && is_on_net_trap && d_handle_match(thread->handle, target_thread))
               {
-                target_thread_is_on_user_bp_and_trap_net_trap = 1;
+                initial_target_overlap_vaddr = rip;
               }
             }
           }
@@ -6253,7 +7600,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       D_ServerID server_id = D_ServerID_LocalHost;
       DMN_Event *event = d_ctrl_thread__next_dmn_event(scratch.arena, ctrl_ctx, msg, run_ctrls, run_spoof, &server_id);
       log_infof("}\n\n");
-      
+
       //////////////////////////
       //- rjf: determine event handling
       //
@@ -6265,6 +7612,23 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       switch(event->kind)
       {
         default:{}break;
+        case DMN_EventKind_ExitProcess:
+        {
+          // Do not run an empty set of servers after the last process exits.
+          B32 active = 0;
+          for EachIndex(idx, d_ctrl_state->server_slots_count)
+          {
+            for(D_ServerState *ss = d_ctrl_state->server_slots[idx].first; ss; ss = ss->hash_next)
+            {
+              active |= d_ctrl_thread__server_is_scheduled(ss, 0);
+            }
+          }
+          if(!active)
+          {
+            hard_stop = 1;
+            hard_stop_cause = D_EventCause_Finished;
+          }
+        }break;
         case DMN_EventKind_Error:
         case DMN_EventKind_Halt:
         case DMN_EventKind_SingleStep:
@@ -6661,7 +8025,13 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
           D_ServerRunCtrls *server_ctrls = d_ctrl_thread__server_run_ctrls_from_id(run_ctrls, server_id);
           if(server_ctrls != 0)
           {
-            if(event->user_data != 0)
+            B32 step_past_initial_user_bp = (initial_target_overlap_vaddr != 0 &&
+                                            server_id == target_thread.server_id &&
+                                            event->instruction_pointer == initial_target_overlap_vaddr &&
+                                            dmn_handle_match(event->thread, target_thread_dmn) &&
+                                            event->address == 0);
+            if(step_past_initial_user_bp) {initial_target_overlap_vaddr = 0;}
+            if(event->user_data != 0 && !step_past_initial_user_bp)
             {
               hit_user_bp = 1;
             }
@@ -6673,7 +8043,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
               {
                 if(dmn_handle_match(trap->process, event->process) &&
                    trap->vaddr == event->instruction_pointer &&
-                   (!dmn_handle_match(event->thread, d_dmn_from_handle(target_thread)) || !target_thread_is_on_user_bp_and_trap_net_trap))
+                   !step_past_initial_user_bp)
                 {
                   D_Breakpoint *user_bp = (D_Breakpoint *)trap->id;
                   hit_user_bp = (hit_user_bp || (user_bp != 0));
@@ -6872,6 +8242,7 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       
       //- rjf: trap net logic: single step after hit
       B32 single_step_stop = 0;
+      D_TrapFlags post_step_trap_flags = 0;
       D_EventCause single_step_stop_cause = D_EventCause_Null;
       if(!hard_stop && use_trap_net_logic)
       {
@@ -6913,6 +8284,17 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
               }break;
             }
           }
+
+          if(!single_step_stop)
+          {
+            for(D_TrapNode *node = msg->traps.first; node != 0; node = node->next)
+            {
+              if(node->v.vaddr == thread_post_rip)
+              {
+                post_step_trap_flags |= node->v.flags;
+              }
+            }
+          }
         }
       }
       
@@ -6947,7 +8329,13 @@ d_ctrl_thread__run(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
       B32 trap_net_stop = 0;
       if(!hard_stop && use_trap_net_logic)
       {
-        if(hit_trap_flags & D_TrapFlag_EndStepping) LogInfoNamedBlockF("trap_net__end_step")
+        // A newly reached trap may stop here, but its instruction actions have not run.
+        // Leave traps requiring those actions to the next iteration of the run loop.
+        B32 post_step_stop = ((post_step_trap_flags & D_TrapFlag_EndStepping) &&
+                             !(post_step_trap_flags & ~(D_TrapFlag_EndStepping|D_TrapFlag_IgnoreStackPointerCheck)) &&
+                             ((post_step_trap_flags & D_TrapFlag_IgnoreStackPointerCheck) ||
+                              d_sp_from_thread(target_thread) == sp_check_value));
+        if((hit_trap_flags & D_TrapFlag_EndStepping) || post_step_stop) LogInfoNamedBlockF("trap_net__end_step")
         {
           trap_net_stop = 1;
           use_trap_net_logic = 0;
@@ -7153,6 +8541,53 @@ d_ctrl_thread__single_step(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
     d_c2u_push_events(&evts);
   }
   
+  scratch_end(scratch);
+  ProfEnd();
+}
+
+internal void
+d_ctrl_thread__resolve_platform_tls(DMN_CtrlCtx *ctrl_ctx, D_Msg *msg)
+{
+  ProfBeginFunction();
+  Temp scratch = scratch_begin(0, 0);
+  D_Entity *thread = d_entity_from_handle(msg->entity);
+  U64 platform_tls_vaddr = msg->vaddr;
+  D_PlatformTLSResolutionStatus status = D_PlatformTLSResolutionStatus_Failed;
+  U64 resolved_vaddr = 0;
+  String8 error = {0};
+  if(thread != &d_entity_nil && thread->kind == D_EntityKind_Thread && platform_tls_vaddr != 0)
+  {
+    DMN_TLSAddressResult tls_address = dmn_tls_vaddr_from_thread(scratch.arena, ctrl_ctx, d_dmn_from_handle(thread->handle), platform_tls_vaddr);
+    ins_atomic_u64_inc_eval(&d_ctrl_state->mem_gen);
+    ins_atomic_u64_inc_eval(&d_ctrl_state->reg_gen);
+    ins_atomic_u64_inc_eval(&d_ctrl_state->run_gen);
+    if(tls_address.success && tls_address.vaddr != 0)
+    {
+      status = D_PlatformTLSResolutionStatus_Resolved;
+      resolved_vaddr = tls_address.vaddr;
+    }
+    else
+    {
+      error = tls_address.error.size != 0 ? tls_address.error : str8_lit("platform TLS resolution failed");
+    }
+  }
+  else if(platform_tls_vaddr == 0)
+  {
+    error = str8_lit("platform TLS descriptor address is zero");
+  }
+  else
+  {
+    error = str8_lit("platform TLS resolution requires a valid thread");
+  }
+  D_EventList evts = {0};
+  D_Event *evt = d_event_list_push(scratch.arena, &evts);
+  evt->kind = D_EventKind_PlatformTLSResolution;
+  evt->msg_id = msg->msg_id;
+  evt->entity = msg->entity;
+  evt->platform_tls_status = status;
+  evt->vaddr_rng = r1u64(platform_tls_vaddr, resolved_vaddr);
+  evt->string = error;
+  d_c2u_push_events(&evts);
   scratch_end(scratch);
   ProfEnd();
 }
@@ -7766,6 +9201,7 @@ d_call_stack_artifact_create(String8 key, B32 *cancel_signal, AC_Status *status_
               dst_e->vaddr_range      = src_e->vaddr_range;
               dst_e->stack_base       = src_e->stack_base;
               dst_e->timestamp        = src_e->timestamp;
+              dst_e->dbg_info_key     = src_e->dbg_info_key;
               dst_e->bp_flags         = src_e->bp_flags;
               dst_e->string           = str8_copy(scratch.arena, src_e->string);
               dst_e->os               = src_e->os;
@@ -7847,13 +9283,18 @@ d_call_stack_artifact_create(String8 key, B32 *cancel_signal, AC_Status *status_
         }
         else if(unwind.flags & D_UnwindFlag_Error)
         {
-          good = 0;
+          // Keep failure diagnostics without presenting partial frames as a
+          // successful UI call stack.
+          good = 1;
           retry = 0;
+          call_stack->unwind_flags = unwind.flags;
+          call_stack->unwind_frame_count = unwind.frames.count;
         }
         else
         {
           good = 1;
           call_stack[0] = d_call_stack_from_unwind(arena, process, &unwind);
+          call_stack->unwind_frame_count = unwind.frames.count;
         }
         post_reg_gen = d_reg_gen();
         post_mem_gen = d_mem_gen();
@@ -8001,7 +9442,7 @@ d_call_stack_tree_artifact_create(String8 key, B32 *cancel_signal, AC_Status *st
       D_CallStackTreeNode *thread_node = tree->root;
       for EachIndex(frame_idx, call_stack.frames_count)
       {
-        U64 vaddr = arch_ip_from_reg_block(arch_info, call_stack.frames[frame_idx].regs);
+        U64 vaddr = call_stack.frames[frame_idx].lookup_vaddr;
         U64 depth = call_stack.frames[frame_idx].inline_depth;
         D_CallStackTreeNode *next_node = &d_call_stack_tree_node_nil;
         for(D_CallStackTreeNode *child = thread_node->first; child != &d_call_stack_tree_node_nil; child = child->next)

@@ -43,8 +43,14 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
   F32 code_line_height = ceil_f32(fnt_line_height_from_metrics(&code_font_metrics) * 1.5f);
   F32 big_glyph_advance = fnt_dim_from_tag_size_string(code_font, code_font_size, 0, 0, str8_lit("H")).x;
   Vec2F32 panel_box_dim = dim_2f32(rect);
-  F32 scroll_bar_dim = floor_f32(main_font_size*1.5f);
-  Vec2F32 code_area_dim = v2f32(panel_box_dim.x - scroll_bar_dim, panel_box_dim.y - scroll_bar_dim);
+  UI_ScrollRegionParams scroll_region_params = {0};
+  UI_FontSize(main_font_size)
+  {
+    scroll_region_params = ui_scroll_region_params(r2f32p(0, 0, panel_box_dim.x, panel_box_dim.y),
+                                                   UI_ScrollAxisPolicy_Always, UI_ScrollAxisPolicy_Always);
+  }
+  UI_ScrollRegion scroll_region = ui_scroll_region_layout(scroll_region_params);
+  Vec2F32 code_area_dim = dim_2f32(scroll_region.viewport);
   S64 num_possible_visible_lines = (S64)(code_area_dim.y/code_line_height)+1;
   D_Entity *thread = d_entity_from_handle(rd_regs()->thread);
   D_Entity *process = d_entity_ancestor_from_kind(thread, D_EntityKind_Process);
@@ -347,10 +353,37 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
   }
   
   //////////////////////////////
+  //- rjf: calculate scroll bounds
+  //
+  S64 line_size_x = 0;
+  Rng1S64 scroll_idx_rng[Axis2_COUNT] = {0};
+  {
+    line_size_x = (text_info->lines_max_size*big_glyph_advance*3)/2;
+    line_size_x = ClampBot(line_size_x, (S64)big_glyph_advance*120);
+    line_size_x = ClampBot(line_size_x, (S64)code_area_dim.x);
+    scroll_idx_rng[Axis2_X] = r1s64(0, line_size_x-(S64)code_area_dim.x);
+    scroll_idx_rng[Axis2_Y] = r1s64(0, (S64)text_patched.line_map.total_line_count-1);
+  }
+
+  // Build both bars before the content, then use their requested positions
+  // for this frame's virtualized lines. The view still owns wheel/navigation.
+  UI_ScrollRegionAxis scroll_axes[Axis2_COUNT] = {0};
+  scroll_axes[Axis2_X] = (UI_ScrollRegionAxis){scroll_pos.x, scroll_idx_rng[Axis2_X], (S64)code_area_dim.x};
+  scroll_axes[Axis2_Y] = (UI_ScrollRegionAxis){scroll_pos.y, scroll_idx_rng[Axis2_Y], num_possible_visible_lines};
+  UI_Key code_area_key = ui_key_from_string(ui_active_seed_key(), str8_lit("###code_area"));
+  UI_ScrollRegionSignal scroll_region_sig = ui_scroll_region_build(ui_top_parent(), code_area_key, &scroll_region, scroll_axes,
+                                                                  UI_BoxFlag_Scroll|UI_BoxFlag_ScrollPrecise|
+                                                                  UI_BoxFlag_AllowOverflowX|UI_BoxFlag_AllowOverflowY);
+  UI_Box *container_box = scroll_region_sig.content_box;
+  container_box->child_layout_axis = Axis2_Y;
+  scroll_pos = scroll_region_sig.position;
+
+  //////////////////////////////
   //- rjf: determine visible line range / count
   //
-  Rng1S64 visible_line_num_range = r1s64(scroll_pos.y.idx + (S64)(scroll_pos.y.off) + 1 - !!(scroll_pos.y.off < 0),
-                                         scroll_pos.y.idx + (S64)(scroll_pos.y.off) + 1 + num_possible_visible_lines);
+  F32 visible_scroll_y = ui_scroll_pt_offset(scroll_pos.y);
+  Rng1S64 visible_line_num_range = r1s64(scroll_pos.y.idx + (S64)floor_f32(visible_scroll_y) + 1,
+                                        scroll_pos.y.idx + (S64)floor_f32(visible_scroll_y) + 2 + num_possible_visible_lines);
   Rng1S64 target_visible_line_num_range = r1s64(scroll_pos.y.idx + 1,
                                                 scroll_pos.y.idx + 1 + num_possible_visible_lines);
   U64 visible_line_count = 0;
@@ -364,19 +397,6 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
     target_visible_line_num_range.min = Max(1, target_visible_line_num_range.min);
     target_visible_line_num_range.max = Max(1, target_visible_line_num_range.max);
     visible_line_count = (U64)dim_1s64(visible_line_num_range)+1;
-  }
-  
-  //////////////////////////////
-  //- rjf: calculate scroll bounds
-  //
-  S64 line_size_x = 0;
-  Rng1S64 scroll_idx_rng[Axis2_COUNT] = {0};
-  {
-    line_size_x = (text_info->lines_max_size*big_glyph_advance*3)/2;
-    line_size_x = ClampBot(line_size_x, (S64)big_glyph_advance*120);
-    line_size_x = ClampBot(line_size_x, (S64)code_area_dim.x);
-    scroll_idx_rng[Axis2_X] = r1s64(0, line_size_x-(S64)code_area_dim.x);
-    scroll_idx_rng[Axis2_Y] = r1s64(0, (S64)text_patched.line_map.total_line_count-1);
   }
   
   //////////////////////////////
@@ -475,7 +495,7 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
     code_slice_params.catchall_margin_width_px  = catchall_margin_width_px;
     code_slice_params.line_num_width_px         = line_num_width_px;
     code_slice_params.line_text_max_width_px    = (F32)line_size_x;
-    code_slice_params.margin_float_off_px       = scroll_pos.x.idx + floor_f32(scroll_pos.x.off);
+    code_slice_params.margin_float_off_px       = scroll_pos.x.idx + floor_f32(ui_scroll_pt_offset(scroll_pos.x));
     
     // rjf: fill line text / ranges
     {
@@ -767,21 +787,6 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
   }
   
   //////////////////////////////
-  //- rjf: build container
-  //
-  UI_Box *container_box = &ui_nil_box;
-  {
-    ui_set_next_pref_width(ui_px(code_area_dim.x, 1));
-    ui_set_next_pref_height(ui_px(code_area_dim.y, 1));
-    ui_set_next_child_layout_axis(Axis2_Y);
-    container_box = ui_build_box_from_stringf(UI_BoxFlag_Clip|
-                                              UI_BoxFlag_Scroll|
-                                              UI_BoxFlag_AllowOverflowX|
-                                              UI_BoxFlag_AllowOverflowY,
-                                              "###code_area");
-  }
-  
-  //////////////////////////////
   //- rjf: cancelled search query -> center cursor
   //
   if(!search_query_is_active && cv->drifted_for_search)
@@ -914,8 +919,8 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
   UI_Parent(container_box)
   {
     //- rjf: build fractional space
-    container_box->view_off.x = container_box->view_off_target.x = scroll_pos.x.idx + scroll_pos.x.off;
-    container_box->view_off.y = container_box->view_off_target.y = code_line_height*mod_f32(scroll_pos.y.off, 1.f) + code_line_height*(scroll_pos.y.off < 0) - code_line_height*(scroll_pos.y.off == -1.f && scroll_pos.y.idx == 1);
+    container_box->view_off.x = container_box->view_off_target.x = scroll_pos.x.idx + ui_scroll_pt_offset(scroll_pos.x);
+    container_box->view_off.y = container_box->view_off_target.y = code_line_height*(visible_scroll_y - floor_f32(visible_scroll_y));
     
     //- rjf: build code slice
     RD_CodeSliceSignal sig = {0};
@@ -1050,45 +1055,13 @@ rd_code_view_build(Arena *arena, RD_CodeViewState *cv, RD_CodeViewBuildFlags fla
   }
   
   //////////////////////////////
-  //- rjf: build horizontal scroll bar
-  //
-  {
-    ui_set_next_fixed_x(0);
-    ui_set_next_fixed_y(code_area_dim.y);
-    ui_set_next_fixed_width(panel_box_dim.x - scroll_bar_dim);
-    ui_set_next_fixed_height(scroll_bar_dim);
-    {
-      scroll_pos.x = ui_scroll_bar(Axis2_X,
-                                   ui_px(scroll_bar_dim, 1.f),
-                                   scroll_pos.x,
-                                   scroll_idx_rng[Axis2_X],
-                                   (S64)code_area_dim.x);
-    }
-  }
-  
-  //////////////////////////////
-  //- rjf: build vertical scroll bar
-  //
-  {
-    ui_set_next_fixed_x(code_area_dim.x);
-    ui_set_next_fixed_y(0);
-    ui_set_next_fixed_width(scroll_bar_dim);
-    ui_set_next_fixed_height(panel_box_dim.y - scroll_bar_dim);
-    {
-      scroll_pos.y = ui_scroll_bar(Axis2_Y,
-                                   ui_px(scroll_bar_dim, 1.f),
-                                   scroll_pos.y,
-                                   scroll_idx_rng[Axis2_Y],
-                                   num_possible_visible_lines);
-    }
-  }
-  
-  //////////////////////////////
   //- rjf: top-level container interaction (scrolling)
   //
   if(text_is_ready)
   {
     UI_Signal sig = ui_signal_from_box(container_box);
+    ui_scroll_pt_scroll(&scroll_pos.x, sig.scroll_px.x, scroll_idx_rng[Axis2_X], 0);
+    ui_scroll_pt_scroll(&scroll_pos.y, sig.scroll_px.y/code_line_height, scroll_idx_rng[Axis2_Y], 0);
     if(sig.scroll.x != 0)
     {
       S64 new_idx = scroll_pos.x.idx+sig.scroll.x*big_glyph_advance;
@@ -1331,11 +1304,10 @@ rd_watch_row_info_from_row(Arena *arena, EV_Row *row)
         D_CallStack call_stack = d_call_stack_from_thread(access, entity->handle, call_stack_high_priority, call_stack_high_priority ? rd_state->frame_eval_memread_endt_us : 0);
         if(1 <= frame_num && frame_num <= call_stack.frames_count)
         {
-          ARCH_Info *arch_info = arch_info_from_arch(entity->arch);
           D_CallStackFrame *f = &call_stack.frames[frame_num-1];
           info.callstack_unwind_index = f->unwind_count;
           info.callstack_inline_depth = f->inline_depth;
-          info.callstack_vaddr = arch_ip_from_reg_block(arch_info, f->regs);
+          info.callstack_vaddr = f->lookup_vaddr;
         }
         access_close(access);
       }
@@ -1614,10 +1586,12 @@ rd_watch_row_info_from_row(Arena *arena, EV_Row *row)
         rd_watch_cell_list_push_new(arena, &info.cells, RD_WatchCellKind_Eval, e_eval_wrapf(row->eval, "active"),
                                     .px = floor_f32(ui_top_font_size()*5.5f));
       }
-      if(entity->kind == D_EntityKind_Thread)
+      if(entity->kind == D_EntityKind_Process ||
+         entity->kind == D_EntityKind_Thread)
       {
         RD_CmdKind cmd_kind = RD_CmdKind_SelectEntity;
-        if(d_handle_match(entity->handle, rd_base_regs()->thread))
+        if(entity->kind == D_EntityKind_Thread &&
+           d_handle_match(entity->handle, rd_base_regs()->thread))
         {
           cmd_kind = RD_CmdKind_DeselectEntity;
         }
@@ -2109,6 +2083,22 @@ rd_info_from_watch_row_cell(Arena *arena, EV_Row *row, EV_StringFlags string_fla
           
           // rjf: generate string based on that expression & fill
           String8 string = rd_value_string_from_eval(arena, rd_view_query_input(), &string_params, font, font_size, max_size_px, cell->eval);
+          // A fallback is a display label only; retain the original address
+          // evaluation for navigation, selection and expression semantics.
+          if(row_info->callstack_thread != &d_entity_nil && cell->index == 1 && row_info->callstack_inline_depth == 0)
+          {
+            Access *access = access_open();
+            D_Entity *process = d_process_from_entity(row_info->callstack_thread);
+            D_Entity *module = d_module_from_process_vaddr(process, row_info->callstack_vaddr);
+            U64 voff = d_voff_from_vaddr(module, row_info->callstack_vaddr);
+            RDI_Parsed *rdi = di_rdi_from_key(access, d_dbgi_key_from_module(module), 0, 0);
+            D_SymbolName symbol = d_symbol_name_from_module_voff(arena, access, module->handle, rdi, voff);
+            if(symbol.kind == D_SymbolNameKind_SymbolTable)
+            {
+              string = push_str8f(arena, "%S + 0x%I64x [symbol]", symbol.name, voff-symbol.voff);
+            }
+            access_close(access);
+          }
           if(is_code)
           {
             eval_fstrs = rd_fstrs_from_code_string(arena, 1, 0, ui_color_from_name(str8_lit("text")), string);
@@ -2401,39 +2391,28 @@ RD_VIEW_UI_FUNCTION_DEF(text)
       for EachNode(override_n, String8Node, overrides.first)
       {
         String8 file_path = override_n->string;
-        String8 file_path_normalized = lower_from_str8(scratch.arena, path_normalized_from_string(scratch.arena, file_path));
-        B32 good_src_id = 0;
-        U32 src_id = 0;
-        RDI_NameMap *mapptr = rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_NormalSourcePaths);
-        RDI_ParsedNameMap map = {0};
-        rdi_parsed_from_name_map(rdi, mapptr, &map);
-        RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &map, file_path_normalized.str, file_path_normalized.size);
-        if(node != 0)
+        String8 file_path_normalized = path_normalized_from_string(scratch.arena, file_path);
+        U32 src_id = rdi_source_file_idx_from_path(rdi, file_path_normalized);
+        if(src_id != 0)
         {
-          U32 id_count = 0;
-          U32 *ids = rdi_matches_from_map_node(rdi, node, &id_count);
-          if(id_count > 0)
+          RDI_SourceFile *src = rdi_element_from_name_idx(rdi, SourceFiles, src_id);
+          RDI_SourceLineMap *src_line_map = rdi_element_from_name_idx(rdi, SourceLineMaps, src->source_line_map_idx);
+          RDI_ParsedSourceLineMap parsed_src_line_map = {0};
+          rdi_parsed_from_source_line_map(rdi, src_line_map, &parsed_src_line_map);
+          if(src_line_map->voff_count != 0)
           {
-            U32 src_id = ids[0];
-            RDI_SourceFile *src = rdi_element_from_name_idx(rdi, SourceFiles, src_id);
-            RDI_SourceLineMap *src_line_map = rdi_element_from_name_idx(rdi, SourceLineMaps, src->source_line_map_idx);
-            RDI_ParsedSourceLineMap parsed_src_line_map = {0};
-            rdi_parsed_from_source_line_map(rdi, src_line_map, &parsed_src_line_map);
-            if(src_line_map->voff_count != 0)
+            RDI_Unit *unit = rdi_unit_from_voff(rdi, parsed_src_line_map.voffs[0]);
+            switch((RDI_LanguageEnum)unit->language)
             {
-              RDI_Unit *unit = rdi_unit_from_voff(rdi, parsed_src_line_map.voffs[0]);
-              switch((RDI_LanguageEnum)unit->language)
-              {
-                case RDI_Language_NULL:
-                case RDI_Language_COUNT:
-                case RDI_Language_Masm:
-                {}break;
-                case RDI_Language_C:        {rd_regs()->lang_kind = TXT_LangKind_C;}break;
-                case RDI_Language_CPlusPlus:{rd_regs()->lang_kind = TXT_LangKind_CPlusPlus;}break;
-              }
+              case RDI_Language_NULL:
+              case RDI_Language_COUNT:
+              case RDI_Language_Masm:
+              {}break;
+              case RDI_Language_C:        {rd_regs()->lang_kind = TXT_LangKind_C;}break;
+              case RDI_Language_CPlusPlus:{rd_regs()->lang_kind = TXT_LangKind_CPlusPlus;}break;
             }
-            break;
           }
+          break;
         }
       }
     }
@@ -2548,34 +2527,22 @@ RD_VIEW_UI_FUNCTION_DEF(text)
       // rjf: unpack RDI
       RDI_Parsed *rdi = di_rdi_from_key(access, dbgi_key, 0, 0);
       
-      // rjf: file_path_normalized * rdi -> src_id
+      // rjf: file_path * rdi -> src_id
       for EachNode(override_n, String8Node, overrides.first)
       {
         String8 file_path = override_n->string;
-        String8 file_path_normalized = rdim_normalized_from_path(scratch.arena, file_path);
-        B32 good_src_id = 0;
-        U32 src_id = 0;
         if(rdi != &rdi_parsed_nil)
         {
-          RDI_NameMap *mapptr = rdi_element_from_name_idx(rdi, NameMaps, RDI_NameMapKind_NormalSourcePaths);
-          RDI_ParsedNameMap map = {0};
-          rdi_parsed_from_name_map(rdi, mapptr, &map);
-          RDI_NameMapNode *node = rdi_name_map_lookup(rdi, &map, file_path_normalized.str, file_path_normalized.size);
-          if(node != 0)
+          U32 src_id = rdi_source_file_idx_from_path(rdi, file_path);
+          if(src_id != 0)
           {
-            U32 id_count = 0;
-            U32 *ids = rdi_matches_from_map_node(rdi, node, &id_count);
-            if(id_count > 0)
-            {
-              U32 src_id = ids[0];
-              RDI_SourceFile *src = rdi_element_from_name_idx(rdi, SourceFiles, src_id);
-              checksum_kind = src->checksum_kind;
-              RDI_SectionKind checksum_section_kind = rdi_section_kind_from_checksum_kind(checksum_kind);
-              U64 checksum_size = rdi_section_element_size_table[checksum_section_kind];
-              U8 *checksum_data = (U8 *)rdi_section_raw_element_from_kind_idx(rdi, checksum_section_kind, src->checksum_idx);
-              checksum_expected = str8_copy(scratch.arena, str8(checksum_data, checksum_size));
-              break;
-            }
+            RDI_SourceFile *src = rdi_element_from_name_idx(rdi, SourceFiles, src_id);
+            checksum_kind = src->checksum_kind;
+            RDI_SectionKind checksum_section_kind = rdi_section_kind_from_checksum_kind(checksum_kind);
+            U64 checksum_size = rdi_section_element_size_table[checksum_section_kind];
+            U8 *checksum_data = (U8 *)rdi_section_raw_element_from_kind_idx(rdi, checksum_section_kind, src->checksum_idx);
+            checksum_expected = str8_copy(scratch.arena, str8(checksum_data, checksum_size));
+            break;
           }
         }
       }
@@ -2724,9 +2691,21 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
     }
     else
     {
+      D_Entity *selected_process = d_entity_from_handle(rd_regs()->process);
       auto_selected = 1;
-      auto_space = rd_eval_space_from_ctrl_entity(d_entity_from_handle(rd_regs()->process), D_EvalSpaceKind_Entity);
-      eval = e_eval_from_stringf("(reg:rip & (~(0x1000 - 1)))");
+      auto_space = rd_eval_space_from_ctrl_entity(selected_process, D_EvalSpaceKind_Entity);
+      String8 ip_register_name = str8_lit("rip");
+      ARCH_Info *arch_info = arch_info_from_arch(selected_process->arch);
+      if(arch_info != &arch_info_nil &&
+         arch_info->instruction_pointer_reg_code < arch_info->reg_code_count)
+      {
+        String8 name = arch_info->reg_code_name_table[arch_info->instruction_pointer_reg_code];
+        if(name.size != 0)
+        {
+          ip_register_name = name;
+        }
+      }
+      eval = e_eval_from_stringf("(reg:%S & (~(0x1000 - 1)))", ip_register_name);
     }
   }
   
@@ -2771,6 +2750,29 @@ RD_VIEW_UI_FUNCTION_DEF(disasm)
   Rng1U64 range = rd_space_range_from_eval(eval);
   Arch arch = rd_arch_from_eval(eval);
   D_Entity *space_entity = rd_ctrl_entity_from_eval_space(space);
+  if(auto_selected && space_entity->kind == D_EntityKind_Process)
+  {
+    U64 anchor_vaddr = 0;
+    if(dv->temp_look_vaddr != 0 && dv->temp_look_run_gen == d_run_gen())
+    {
+      anchor_vaddr = dv->temp_look_vaddr;
+    }
+    else
+    {
+      D_Entity *selected_thread = d_entity_from_handle(rd_regs()->thread);
+      if(d_entity_ancestor_from_kind(selected_thread, D_EntityKind_Process) == space_entity)
+      {
+        anchor_vaddr = d_cached_ip_from_thread_frame_idx(selected_thread, 0);
+      }
+    }
+    D_Entity *anchor_module = d_module_from_process_vaddr(space_entity, anchor_vaddr);
+    if(anchor_module != &d_entity_nil &&
+       range.min < anchor_module->vaddr_range.min &&
+       contains_1u64(range, anchor_vaddr))
+    {
+      range.min = anchor_module->vaddr_range.min;
+    }
+  }
   D_Entity *dasm_module = &d_entity_nil;
   DI_Key dbgi_key = {0};
   String8 dbgi_path = {0};
@@ -3067,14 +3069,20 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
   //////////////////////////////
   //- rjf: calculate rectangles
   //
-  F32 scroll_bar_dim = floor_f32(ui_bottom_font_size()*1.5f);
   Vec2F32 panel_dim = dim_2f32(rect);
   F32 footer_dim = floor_f32(tab_font_size*3.f);
   Rng2F32 addrbar_rect = r2f32p(0, 0, panel_dim.x, tab_font_size*3.f);
   Rng2F32 peekbar_rect = r2f32p(0, addrbar_rect.y1, panel_dim.x, addrbar_rect.y1 + tab_font_size*3.f);
   Rng2F32 header_rect = r2f32p(0, peekbar_rect.y1, panel_dim.x, peekbar_rect.y1 + row_height_px);
-  Rng2F32 footer_rect = r2f32p(0, panel_dim.y-footer_dim, panel_dim.x-scroll_bar_dim, panel_dim.y);
-  Rng2F32 content_rect = r2f32p(0, header_rect.y1, panel_dim.x-scroll_bar_dim, panel_dim.y);
+  UI_ScrollRegionParams memory_region_params = {0};
+  UI_FontSize(ui_bottom_font_size())
+  {
+    memory_region_params = ui_scroll_region_params(r2f32p(0, header_rect.y1, panel_dim.x, Max(header_rect.y1, panel_dim.y-footer_dim)),
+                                                   UI_ScrollAxisPolicy_Off, UI_ScrollAxisPolicy_Always);
+  }
+  UI_ScrollRegion memory_region = ui_scroll_region_layout(memory_region_params);
+  Rng2F32 footer_rect = r2f32p(0, panel_dim.y-footer_dim, memory_region.viewport.x1, panel_dim.y);
+  Rng2F32 content_rect = r2f32p(0, header_rect.y1, memory_region.viewport.x1, panel_dim.y);
   
   //////////////////////////////
   //- rjf: determine visible range of rows (occluded & non-occluded)
@@ -3428,6 +3436,32 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
   Rng1U64 selection = union_1u64(r1u64(cursor_base_vaddr, cursor_base_vaddr+cursor_size-1),
                                  r1u64(mark_base_vaddr, mark_base_vaddr+cursor_size-1));
   
+  //////////////////////////////
+  //- rjf: build main container
+  //
+  UI_Box *container_box = &ui_nil_box;
+  {
+    Vec2F32 dim = dim_2f32(rect);
+    ui_set_next_fixed_width(dim.x);
+    ui_set_next_fixed_height(dim.y);
+    ui_set_next_child_layout_axis(Axis2_Y);
+    container_box = ui_build_box_from_stringf(0, "memory_view_container");
+  }
+
+  // Keep fixed controls outside the region. Build bars before the memory
+  // rows so overlays win hits, and apply dragging before fetching bytes.
+  UI_ScrollRegionAxis scroll_axes[Axis2_COUNT] = {0};
+  scroll_axes[Axis2_Y] = (UI_ScrollRegionAxis){scroll_pos.y, scroll_idx_rng, num_possible_visible_rows};
+  UI_Key scroll_key = ui_key_from_string(container_box->key, str8_lit("scrollable_box"));
+  UI_ScrollRegionSignal scroll_sig = {0};
+  UI_FontSize(ui_bottom_font_size())
+  {
+    scroll_sig = ui_scroll_region_build(container_box, scroll_key, &memory_region, scroll_axes,
+                                        UI_BoxFlag_Scroll|UI_BoxFlag_AllowOverflowY);
+  }
+  scroll_pos.y = scroll_sig.position.y;
+  UI_Box *scrollable_box = scroll_sig.content_box;
+
   ////////////////////////////
   //- rjf: determine visible range of rows (including occluded)
   //
@@ -3589,7 +3623,7 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
     {
       ARCH_Info *arch_info = arch_info_from_arch(selected_thread->arch);
       Vec4F32 symbol_color = ui_color_from_name(str8_lit("code_symbol"));
-      U64 last_rip = arch_ip_from_reg_block(arch_info, selected_call_stack.concrete_frames[0]->regs);
+      U64 last_rip = selected_call_stack.concrete_frames[0]->lookup_vaddr;
       U64 last_stack_top = arch_sp_from_reg_block(arch_info, selected_call_stack.concrete_frames[0]->regs);
       for(U64 idx = 1; idx < selected_call_stack.concrete_frames_count; idx += 1)
       {
@@ -3602,7 +3636,7 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
         {
           Access *access = access_open();
           U64 f_rip_vaddr = last_rip;
-          last_rip = arch_ip_from_reg_block(arch_info, f->regs);
+          last_rip = f->lookup_vaddr;
           D_Entity *module = d_module_from_process_vaddr(selected_process, f_rip_vaddr);
           U64 f_rip_voff = d_voff_from_vaddr(module, f_rip_vaddr);
           DI_Key dbgi_key = d_dbgi_key_from_module(module);
@@ -3919,35 +3953,6 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
     access_close(access);
   }
   
-  //////////////////////////////
-  //- rjf: build main container
-  //
-  UI_Box *container_box = &ui_nil_box;
-  {
-    Vec2F32 dim = dim_2f32(rect);
-    ui_set_next_fixed_width(dim.x);
-    ui_set_next_fixed_height(dim.y);
-    ui_set_next_child_layout_axis(Axis2_Y);
-    container_box = ui_build_box_from_stringf(0, "memory_view_container");
-  }
-  
-  //////////////////////////////
-  //- rjf: build scroll bar
-  //
-  UI_Parent(container_box) UI_FontSize(ui_bottom_font_size())
-  {
-    ui_set_next_fixed_x(content_rect.x1);
-    ui_set_next_fixed_y(header_rect.y0);
-    ui_set_next_fixed_width(scroll_bar_dim);
-    ui_set_next_fixed_height(dim_2f32(rect).y - dim_2f32(addrbar_rect).y - dim_2f32(peekbar_rect).y);
-    {
-      scroll_pos.y = ui_scroll_bar(Axis2_Y,
-                                   ui_px(scroll_bar_dim, 1.f),
-                                   scroll_pos.y,
-                                   scroll_idx_rng,
-                                   num_possible_visible_rows);
-    }
-  }
   
   //////////////////////////////
   //- rjf: build address bar
@@ -4078,7 +4083,7 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
       ui_set_next_pref_width(ui_children_sum(1));
       ui_row_begin();
       F32 x_off_px = 0;
-      F32 x_max_px = dim_2f32(rect).x - scroll_bar_dim;
+      F32 x_max_px = memory_region.viewport.x1;
       for EachNode(n, String8Node, peek_type_list.first)
       {
         String8 type_string = n->string;
@@ -4306,30 +4311,20 @@ RD_VIEW_UI_FUNCTION_DEF(memory)
     }
   }
   
-  //////////////////////////////
-  //- rjf: build scrollable box
-  //
-  UI_Box *scrollable_box = &ui_nil_box;
-  UI_Parent(container_box)
-  {
-    ui_set_next_fixed_x(content_rect.x0);
-    ui_set_next_fixed_y(content_rect.y0);
-    ui_set_next_fixed_width(dim_2f32(content_rect).x);
-    ui_set_next_fixed_height(dim_2f32(content_rect).y);
-    scrollable_box = ui_build_box_from_stringf(UI_BoxFlag_Clip|
-                                               UI_BoxFlag_Scroll|
-                                               UI_BoxFlag_AllowOverflowY,
-                                               "scrollable_box");
-    container_box->view_off.x = container_box->view_off_target.x = scroll_pos.x.idx + scroll_pos.x.off;
-    scrollable_box->view_off.y = scrollable_box->view_off_target.y = floor_f32(row_height_px*mod_f32(scroll_pos.y.off, 1.f) + row_height_px*(scroll_pos.y.off < 0));
-  }
+  // The overscan row keeps its original screen position while the region
+  // clips it beneath the fixed header, rather than moving the clip rectangle.
+  container_box->view_off.x = container_box->view_off_target.x = scroll_pos.x.idx + scroll_pos.x.off;
+  scrollable_box->view_off.y = scrollable_box->view_off_target.y =
+    header_rect.y1 - content_rect.y0 +
+    floor_f32(row_height_px*mod_f32(scroll_pos.y.off, 1.f) + row_height_px*(scroll_pos.y.off < 0));
   
   //////////////////////////////
   //- rjf: build row container/overlay
   //
   UI_Box *row_container_box = &ui_nil_box;
   UI_Box *row_overlay_box = &ui_nil_box;
-  UI_Parent(scrollable_box) UI_WidthFill UI_HeightFill
+  UI_Parent(scrollable_box) UI_WidthFill
+    UI_PrefHeight(ui_px(dim_2f32(memory_region.viewport).y + scrollable_box->view_off.y, 1.f))
   {
     ui_set_next_child_layout_axis(Axis2_Y);
     row_container_box = ui_build_box_from_stringf(UI_BoxFlag_Clickable, "row_container");
@@ -5512,7 +5507,7 @@ RD_VIEW_UI_FUNCTION_DEF(geo3d)
   //- rjf: unpack parameters
   //
   U64 count        = rd_view_setting_u64_from_name(str8_lit("count"));
-  U64 vtx_base_off = rd_view_setting_u64_from_name(str8_lit("vtx"));
+  U64 vtx_base_off = rd_view_setting_addr_from_name(str8_lit("vtx"));
   U64 vtx_size     = rd_view_setting_u64_from_name(str8_lit("vtx_size"));
   F32 yaw_target   = rd_view_setting_f32_from_name(str8_lit("yaw"));
   F32 pitch_target = rd_view_setting_f32_from_name(str8_lit("pitch"));

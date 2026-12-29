@@ -644,6 +644,11 @@ thread_launch(ThreadEntryPointFunctionType *f, void *p)
   entity->thread.func = f;
   entity->thread.ptr = p;
   entity->thread.handle = CreateThread(0, 0, w32_thread_entry_point, entity, 0, &entity->thread.tid);
+  if(entity->thread.handle == 0)
+  {
+    w32_entity_release(entity);
+    entity = 0;
+  }
   Thread result = {IntFromPtr(entity)};
   ProfEnd();
   return result;
@@ -1070,6 +1075,10 @@ file_read(File file, Rng1U64 rng, void *out_data)
     DWORD      read_size  = 0;
     OVERLAPPED overlapped = { .Offset = (U32)off, .OffsetHigh = (U32)(off >> 32) };
     if( ! ReadFile(handle, ptr, amt32, &read_size, &overlapped))
+    {
+      break;
+    }
+    if(read_size == 0)
     {
       break;
     }

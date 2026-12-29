@@ -15,14 +15,14 @@ d2rt_line_writer_begin(void)
 }
 
 internal RDIM_BakeParams
-d2rt_convert_lines(Arena *arena, DW_Raw raw)
+d2rt_convert_lines(Arena *arena, DW_Raw raw, RDIM_SubsetFlags subset_flags)
 {
   D2R_ConvertParams params = {0};
   params.exe_name = str8_lit("line_test");
   params.arch = Arch_x64;
   params.base_vaddr = 0x1000;
   params.raw = raw;
-  params.subset_flags = RDIM_SubsetFlag_All;
+  params.subset_flags = subset_flags;
   params.deterministic = 1;
   RDIM_BinarySection *section = rdim_binary_section_list_push(arena, &params.binary_sections);
   section->name = str8_lit(".text");
@@ -84,7 +84,7 @@ Test(d2r_line_eof_without_end_sequence)
     
     // Conversion output must outlive the converter's nested scratch scopes.
     Arena *convert_arena = arena_alloc();
-    RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw);
+    RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw, RDIM_SubsetFlag_All);
     TestCheck(result.line_tables.total_count == 1 && result.line_tables.first != 0);
     TestCheck(result.line_tables.first->count == 1);
     RDIM_LineTable *table = &result.line_tables.first->v[0];
@@ -123,7 +123,7 @@ Test(d2r_line_end_sequence_then_second_sequence)
   
   // Conversion output must outlive the converter's nested scratch scopes.
   Arena *convert_arena = arena_alloc();
-  RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw);
+  RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw, RDIM_SubsetFlag_All);
   TestCheck(result.line_tables.total_count == 1 && result.line_tables.first != 0);
   TestCheck(result.line_tables.first->count == 1);
   RDIM_LineTable *table = &result.line_tables.first->v[0];
@@ -168,7 +168,7 @@ Test(d2r_line_file_changes)
   
   // conversion output must outlive the converter's nested scratch scopes
   Arena *convert_arena = arena_alloc();
-  RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw);
+  RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw, RDIM_SubsetFlag_All);
   TestCheck(result.line_tables.total_count == 1 && result.line_tables.first != 0);
   TestCheck(result.line_tables.first->count == 1);
   RDIM_LineTable *table = &result.line_tables.first->v[0];
@@ -178,10 +178,10 @@ Test(d2r_line_file_changes)
   TestCheck(table->first_seq->next->next != 0 && table->first_seq->next->next == table->last_seq);
   TestCheck(table->last_seq->next == 0);
   
-  // file changes terminate at the PC of set_file, before the next emitted row advances it
-  U64 first_voffs[] = {0x10, 0x14, 0x20};
+  // DW_LNS_set_file changes the register. The next emitted row ends the prior range.
+  U64 first_voffs[] = {0x10, 0x14, 0x30};
   U32 first_lines[] = {10, 11};
-  U64 second_voffs[] = {0x30, 0x34, 0x40};
+  U64 second_voffs[] = {0x30, 0x34, 0x50};
   U32 second_lines[] = {11, 12};
   U64 third_voffs[] = {0x50, 0x60};
   U32 third_lines[] = {11};
@@ -251,16 +251,17 @@ Test(d2r_fold_inlined_lines)
   DW_Raw raw = dw_input_from_writer_sections(arena, writer);
   dw_writer_end(&writer);
 
-  // With fold_inlined_lines=0, raw innermost lines are preserved.
+  // Preserve the innermost rows when neither inline sites nor folding are requested.
   {
     Arena *convert_arena = arena_alloc();
-    RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw);
+    RDIM_BakeParams result = d2rt_convert_lines(convert_arena, raw, RDIM_SubsetFlag_All & ~RDIM_SubsetFlag_InlineLineInfo);
     RDIM_LineTable *table = &result.line_tables.first->v[0];
     TestCheck(table->seq_count == 5 && table->line_count == 5);
     arena_release(convert_arena);
   }
 
-  // With fold_inlined_lines=1, all three inlined rows fold to caller.c:50.
+  // Explicit folding and emitting inline sites both fold the unit rows to caller.c:50.
+  for(B32 explicit_fold = 0; explicit_fold <= 1; explicit_fold += 1)
   {
     Arena *convert_arena = arena_alloc();
     D2R_ConvertParams params = {0};
@@ -269,8 +270,9 @@ Test(d2r_fold_inlined_lines)
     params.base_vaddr         = 0x1000;
     params.raw                = raw;
     params.subset_flags       = RDIM_SubsetFlag_All;
+    if(explicit_fold) {params.subset_flags &= ~RDIM_SubsetFlag_InlineLineInfo;}
     params.deterministic      = 1;
-    params.fold_inlined_lines = 1;
+    params.fold_inlined_lines = explicit_fold;
     RDIM_BinarySection *section = rdim_binary_section_list_push(convert_arena, &params.binary_sections);
     section->name     = str8_lit(".text");
     section->voff_opl = 0x1000;
@@ -281,9 +283,11 @@ Test(d2r_fold_inlined_lines)
     RDIM_BakeParams result = d2r_convert(convert_arena, &params);
     lane_ctx(restore_lane_ctx);
 
-    TestCheck(result.line_tables.total_count == 1 && result.line_tables.first != 0);
-    RDIM_LineTable *table = &result.line_tables.first->v[0];
-    TestCheck(table->seq_count == 1 && table->line_count == 3);
+    TestCheck(result.units.total_count == 1 && result.units.first != 0);
+    TestCheck(result.units.first->v[0].inline_sites.total_count == (explicit_fold ? 0 : 2));
+    TestCheck(result.line_tables.total_count == 1 + result.units.first->v[0].inline_sites.total_count);
+    RDIM_LineTable *table = result.units.first->v[0].line_table;
+    TestCheck(table != 0 && table->seq_count == 1 && table->line_count == 3);
     U64 expected_voffs[] = {0x10, 0x18, 0x30, 0x40};
     U32 expected_lines[] = {49, 50, 51};
     TestCheck(d2rt_line_sequence_matches(&table->first_seq->v, str8_lit("c:/d2r/caller.c"), expected_voffs, expected_lines, ArrayCount(expected_lines)));

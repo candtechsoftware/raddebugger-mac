@@ -5,6 +5,11 @@
 #define DBG_ENGINE_USER_H
 
 ////////////////////////////////
+//~ Numerical Constants
+
+#define D_STEP_TRAP_NET_RETRY_LIMIT 100
+
+////////////////////////////////
 //~ rjf: Line Info Types
 
 typedef struct D_Line D_Line;
@@ -101,6 +106,76 @@ struct D_CmdList
 ////////////////////////////////
 //~ rjf: Main State Caches
 
+//- rjf: per-run tls-base-vaddr cache
+
+typedef struct D_RunTLSBaseCacheNode D_RunTLSBaseCacheNode;
+struct D_RunTLSBaseCacheNode
+{
+  D_RunTLSBaseCacheNode *hash_next;
+  D_Handle process;
+  U64 root_vaddr;
+  U64 rip_vaddr;
+  U64 tls_base_vaddr;
+};
+
+typedef struct D_RunTLSBaseCacheSlot D_RunTLSBaseCacheSlot;
+struct D_RunTLSBaseCacheSlot
+{
+  D_RunTLSBaseCacheNode *first;
+  D_RunTLSBaseCacheNode *last;
+};
+
+typedef struct D_RunTLSBaseCache D_RunTLSBaseCache;
+struct D_RunTLSBaseCache
+{
+  Arena *arena;
+  U64 slots_count;
+  D_RunTLSBaseCacheSlot *slots;
+};
+
+//- per-run platform tls-vaddr cache
+
+typedef enum D_PlatformTLSResolutionStatus
+{
+  D_PlatformTLSResolutionStatus_Null,
+  D_PlatformTLSResolutionStatus_Pending,
+  D_PlatformTLSResolutionStatus_Resolved,
+  D_PlatformTLSResolutionStatus_Failed,
+}
+D_PlatformTLSResolutionStatus;
+
+typedef struct D_PlatformTLSResolution D_PlatformTLSResolution;
+struct D_PlatformTLSResolution
+{
+  D_PlatformTLSResolutionStatus status;
+  U64 vaddr;
+  String8 error;
+};
+
+typedef struct D_RunPlatformTLSCacheNode D_RunPlatformTLSCacheNode;
+struct D_RunPlatformTLSCacheNode
+{
+  D_RunPlatformTLSCacheNode *hash_next;
+  D_Handle thread;
+  U64 platform_tls_vaddr;
+  D_PlatformTLSResolution resolution;
+};
+
+typedef struct D_RunPlatformTLSCacheSlot D_RunPlatformTLSCacheSlot;
+struct D_RunPlatformTLSCacheSlot
+{
+  D_RunPlatformTLSCacheNode *first;
+  D_RunPlatformTLSCacheNode *last;
+};
+
+typedef struct D_RunPlatformTLSCache D_RunPlatformTLSCache;
+struct D_RunPlatformTLSCache
+{
+  Arena *arena;
+  U64 slots_count;
+  D_RunPlatformTLSCacheSlot *slots;
+};
+
 //- rjf: per-run locals cache
 
 typedef struct D_RunLocalsCacheNode D_RunLocalsCacheNode;
@@ -143,6 +218,7 @@ typedef enum D_MsgKind
   D_MsgKind_Detach,
   D_MsgKind_Run,
   D_MsgKind_SingleStep,
+  D_MsgKind_ResolvePlatformTLS,
   D_MsgKind_SetUserEntryPoints,
   D_MsgKind_SetModuleDebugInfoPath,
   D_MsgKind_FreezeThread,
@@ -170,6 +246,7 @@ struct D_Msg
   B32 env_inherit;
   B32 debug_subprocesses;
   B32 auto_download_debug_info;
+  U64 vaddr;
   B32 deploy;
   U64 exception_code_filters[(D_ExceptionCodeKind_COUNT+63)/64];
   String8 address;
@@ -234,6 +311,7 @@ typedef enum D_EventKind
   D_EventKind_SetBreakpoint,
   D_EventKind_UnsetBreakpoint,
   D_EventKind_SetVAddrRangeNote,
+  D_EventKind_PlatformTLSResolution,
   
   //- rjf: memory
   D_EventKind_MemReserve,
@@ -289,6 +367,7 @@ struct D_Event
   D_Handle parent;
   Arch arch;
   U64 u64_code;
+  D_PlatformTLSResolutionStatus platform_tls_status;
   U64 os_id;
   Rng1U64 vaddr_rng;
   U64 rip_vaddr;
@@ -297,6 +376,7 @@ struct D_Event
   U64 tls_index;
   U64 tls_offset;
   U64 timestamp;
+  DI_Key dbg_info_key;
   U32 exception_code;
   U32 rgba;
   D_BreakpointFlags bp_flags;
@@ -337,6 +417,14 @@ struct D_UserState
   C_Root output_log_root;
   
   // rjf: per-run caches
+  U64 tls_base_cache_reggen_idx;
+  U64 tls_base_cache_memgen_idx;
+  D_RunTLSBaseCache tls_base_caches[2];
+  U64 tls_base_cache_gen;
+  U64 platform_tls_cache_reggen_idx;
+  U64 platform_tls_cache_memgen_idx;
+  D_RunPlatformTLSCache platform_tls_caches[2];
+  U64 platform_tls_cache_gen;
   U64 locals_cache_reggen_idx;
   D_RunLocalsCache locals_caches[2];
   U64 locals_cache_gen;
@@ -347,6 +435,11 @@ struct D_UserState
   // rjf: user -> ctrl driving state
   Arena *ctrl_last_run_arena;
   D_RunKind ctrl_last_run_kind;
+  D_CmdKind ctrl_source_step_kind;
+  D_Handle ctrl_source_step_thread;
+  D_Line ctrl_source_step_origin;
+  U64 ctrl_source_step_sp;
+  B32 ctrl_source_step_continuing;
   U64 ctrl_last_run_frame_idx;
   D_RunFlags ctrl_last_run_flags;
   D_TrapList ctrl_last_run_traps;
@@ -393,6 +486,18 @@ internal String8List d_possible_path_overrides_from_maps_path(Arena *arena, D_Pa
 //~ rjf: Debug Info Extraction Type Pure Functions
 
 internal D_LineList d_line_list_copy(Arena *arena, D_LineList *list);
+
+// Keep the producer annotations distinct without changing the RDI encoding.
+typedef enum D_LineKind
+{
+  D_LineKind_Source,
+  D_LineKind_Unattributed,
+  D_LineKind_AlwaysStepInto,
+  D_LineKind_NeverStepInto,
+} D_LineKind;
+internal D_LineKind d_line_kind_from_num(S64 line_num);
+internal B32 d_line_has_source(D_Line *line);
+internal B32 d_line_list_has_source(D_LineList *lines);
 
 ////////////////////////////////
 //~ rjf: Command Type Functions
@@ -454,6 +559,7 @@ internal U64 d_cached_ip_from_thread_unwind(D_Entity *thread, U64 unwind_count);
 internal U64 d_cached_cfa_from_thread_unwind(D_Entity *thread, U64 unwind_count);
 internal E_String2NumMap *d_cached_locals_map_from_dbgi_key_voff(DI_Key dbgi_key, U64 voff);
 internal E_String2NumMap *d_cached_member_map_from_dbgi_key_voff(DI_Key dbgi_key, U64 voff);
+internal D_PlatformTLSResolution d_query_cached_platform_tls_vaddr_from_thread_vaddr(D_Entity *thread, U64 platform_tls_vaddr);
 
 //- rjf: top-level command dispatch
 internal void d_push_cmd(D_CmdKind kind, D_CmdParams *params);

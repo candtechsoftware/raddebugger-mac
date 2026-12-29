@@ -259,6 +259,24 @@ rd_path_from_cfg(CFG_Node *cfg)
   return result;
 }
 
+internal DI_Key
+rd_dbgi_key_from_cfg(CFG_Node *cfg)
+{
+  String8 path = rd_path_from_cfg(cfg);
+  U64 timestamp = 0;
+  try_u64_from_str8_c_rules(cfg_node_child_from_string(cfg, str8_lit("timestamp"))->first->string, &timestamp);
+  D_EntityArray dbg_paths = d_entity_array_from_kind(D_EntityKind_DebugInfoPath);
+  for EachIndex(idx, dbg_paths.count)
+  {
+    D_Entity *dbg_path = dbg_paths.v[idx];
+    if(dbg_path->timestamp == timestamp && str8_match(dbg_path->string, path, 0))
+    {
+      return d_dbgi_key_from_debug_info_path(dbg_path);
+    }
+  }
+  return di_key_from_path_timestamp(path, timestamp);
+}
+
 internal D_Target
 rd_target_from_cfg(Arena *arena, CFG_Node *cfg)
 {
@@ -797,7 +815,7 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
           String8 data = slice.data;
           if(data.size == dim_1u64(range))
           {
-            result = 1;
+            result = !slice.any_byte_bad;
             MemoryCopy(out, data.str, data.size);
             if(out_range_info != 0 && out_range_info->byte_bad_flags)
             {
@@ -819,6 +837,7 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
         {
           Access *access = access_open();
           void *regs_block = 0;
+          U8 *reg_valid = 0;
           if(e_interpret_ctx->reg_unwind_count == 0)
           {
             regs_block = d_cached_reg_block_from_thread(scratch.arena, entity->handle);
@@ -831,6 +850,7 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
             {
               D_CallStackFrame *f = call_stack.concrete_frames[concrete_frame_idx];
               regs_block = f->regs;
+              reg_valid = f->reg_valid;
             }
           }
           if(regs_block != 0)
@@ -842,6 +862,18 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
             U64 read_size = dim_1u64(read_range);
             MemoryCopy(out, (U8 *)regs_block + read_range.min, read_size);
             result = (read_size == dim_1u64(range));
+            for(U64 i = 0; reg_valid != 0 && i < read_size; i += 1)
+            {
+              if(!reg_valid[read_range.min+i])
+              {
+                result = 0;
+                if(out_range_info != 0)
+                {
+                  out_range_info->flags |= E_SpaceRangeFlag_AnyByteBad;
+                  if(out_range_info->byte_bad_flags) {out_range_info->byte_bad_flags[i/64] |= 1ull << (i%64);}
+                }
+              }
+            }
           }
           access_close(access);
         }break;
@@ -913,10 +945,7 @@ rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, R
           if(str8_match(child_schema->string, str8_lit("guid"), 0))
           {
             Access *access = access_open();
-            String8 path = rd_path_from_cfg(root_cfg);
-            U64 timestamp = 0;
-            try_u64_from_str8_c_rules(cfg_node_child_from_string(root_cfg, str8_lit("timestamp"))->first->string, &timestamp);
-            DI_Key key = di_key_from_path_timestamp(path, timestamp);
+            DI_Key key = rd_dbgi_key_from_cfg(root_cfg);
             RDI_Parsed *rdi = di_rdi_from_key(access, key, 0, 0);
             RDI_TopLevelInfo *tli = rdi_element_from_name_idx(rdi, TopLevelInfo, 0);
             Guid guid = {0};
@@ -1447,6 +1476,43 @@ rd_file_path_from_eval_string(Arena *arena, String8 string)
     E_Eval eval = e_eval_from_string(string);
     result = rd_file_path_from_eval(arena, eval);
     scratch_end(scratch);
+  }
+  return result;
+}
+
+internal E_TLSVAddrResolution
+rd_tls_vaddr_from_platform_vaddr(E_Space space, U64 platform_tls_vaddr)
+{
+  E_TLSVAddrResolution result = {0};
+  D_Entity *process = rd_ctrl_entity_from_eval_space(space);
+  D_Entity *thread = rd_ctrl_entity_from_eval_space(e_base_ctx->thread_reg_space);
+  if(process != &d_entity_nil &&
+     process->kind == D_EntityKind_Process &&
+     process->os == OperatingSystem_Mac &&
+     thread != &d_entity_nil &&
+     thread->kind == D_EntityKind_Thread)
+  {
+    D_PlatformTLSResolution resolution = d_query_cached_platform_tls_vaddr_from_thread_vaddr(thread, platform_tls_vaddr);
+    switch(resolution.status)
+    {
+      case D_PlatformTLSResolutionStatus_Pending:
+      {
+        result.status = E_TLSVAddrResolutionStatus_Pending;
+      }break;
+      case D_PlatformTLSResolutionStatus_Resolved:
+      {
+        result.status = E_TLSVAddrResolutionStatus_Resolved;
+        result.vaddr = resolution.vaddr;
+      }break;
+      case D_PlatformTLSResolutionStatus_Failed:
+      {
+        result.status = E_TLSVAddrResolutionStatus_Failed;
+      }break;
+      default:
+      {
+        result.status = E_TLSVAddrResolutionStatus_Failed;
+      }break;
+    }
   }
   return result;
 }
@@ -3369,17 +3435,17 @@ rd_view_ui(Rng2F32 rect)
         ProfScope("build ui")
         {
           Vec2F32 rect_dim = dim_2f32(rect);
-          F32 contents_width_px = (rect_dim.x - floor_f32(ui_bottom_font_size()*1.5f));
           Rng1S64 visible_row_rng = {0};
           UI_ScrollListParams scroll_list_params = {0};
           {
-            scroll_list_params.flags         = UI_ScrollListFlag_All;
-            scroll_list_params.row_height_px = row_height_px;
-            scroll_list_params.dim_px        = rect_dim;
-            scroll_list_params.cursor_range  = r2s64(v2s64(0, 0), v2s64(0, 0));
-            scroll_list_params.item_range    = r1s64(0, block_tree.total_row_count - !!implicit_root);
+            scroll_list_params.flags          = UI_ScrollListFlag_All;
+            scroll_list_params.row_height_px  = row_height_px;
+            scroll_list_params.precise_scroll = 1;
+            scroll_list_params.dim_px         = rect_dim;
+            scroll_list_params.cursor_range   = r2s64(v2s64(0, 0), v2s64(0, 0));
+            scroll_list_params.item_range     = r1s64(0, block_tree.total_row_count - !!implicit_root);
             scroll_list_params.cursor_min_is_empty_selection[Axis2_Y] = 1;
-            scroll_list_params.row_blocks    = row_blocks;
+            scroll_list_params.row_blocks     = row_blocks;
           }
           UI_BoxFlags disabled_flags = ui_top_flags();
           if(d_ctrl_targets_running())
@@ -3395,6 +3461,7 @@ rd_view_ui(Rng2F32 rect)
                           &scroll_list_sig)
             UI_Focus(UI_FocusKind_Null)
           {
+            F32 contents_width_px = ui_top_parent()->fixed_size.x;
             ui_set_next_pref_height(ui_children_sum(1));
             ui_set_next_child_layout_axis(Axis2_Y);
             UI_Box *table = ui_build_box_from_string(0, str8_lit("table"));
@@ -5086,10 +5153,11 @@ rd_view_ui(Rng2F32 rect)
                             }
                           }
                           
-                          // rjf: can't edit, but has thread? -> select
-                          else if(cell_info.entity->kind == D_EntityKind_Thread)
+                          // Process/thread entity cells select the corresponding debug context.
+                          else if(cell_info.entity->kind == D_EntityKind_Process ||
+                                  cell_info.entity->kind == D_EntityKind_Thread)
                           {
-                            rd_cmd(RD_CmdKind_SelectThread, .thread = cell_info.entity->handle);
+                            rd_cmd(RD_CmdKind_SelectEntity, .ctrl_entity = cell_info.entity->handle);
                           }
                           
                           // rjf: other cases, but this watch window is floating, and this has a cfg/entity? -> push query
@@ -5705,7 +5773,7 @@ rd_window_state_from_cfg(CFG_Node *cfg)
     String8 title = rd_push_window_title(scratch.arena);
     ws->os = wm_window_open(r2f32p(pos.x, pos.y, pos.x+size.x, pos.y+size.y), (!has_pos*WM_WindowFlag_UseDefaultPosition)|WM_WindowFlag_CustomBorder, title);
     ws->r = r_window_equip(ws->os);
-    ws->last_dpi = wm_dpi_from_window(ws->os);
+    
     WM_Monitor zero_monitor = {0};
     if(!wm_monitor_match(zero_monitor, preferred_monitor))
     {
@@ -5960,17 +6028,26 @@ rd_window_frame(void)
       cfg_node_release(rd_state->cfg, cfg_node_child_from_string(window, str8_lit("maximized")));
     }
     
-    //- rjf: DPI changes -> xform font size / window size
-    F32 dpi = wm_dpi_from_window(ws->os);
-    if(dpi != ws->last_dpi)
+    //- Scale changes -> xform layout font size and refresh raster caches
+    F32 layout_scale = wm_layout_scale_from_window(ws->os);
+    F32 backing_scale = wm_backing_scale_from_window(ws->os);
+    if(layout_scale != ws->last_layout_scale)
     {
       fnt_reset();
-      F32 current_font_size = rd_font_size();
-      F32 new_font_size = current_font_size * (dpi / ws->last_dpi);
-      new_font_size = Clamp(6.f, new_font_size, 72.f);
-      CFG_Node *font_size_cfg = cfg_node_child_from_string_or_alloc(rd_state->cfg, window, str8_lit("font_size"));
-      cfg_node_new_replacef(rd_state->cfg, font_size_cfg, "%I64u", (U64)new_font_size);
-      ws->last_dpi = dpi;
+      if(ws->last_layout_scale != 0)
+      {
+        F32 current_font_size = rd_font_size();
+        F32 new_font_size = current_font_size * (layout_scale / ws->last_layout_scale);
+        new_font_size = Clamp(6.f, new_font_size, 72.f);
+        CFG_Node *font_size_cfg = cfg_node_child_from_string_or_alloc(rd_state->cfg, window, str8_lit("font_size"));
+        cfg_node_new_replacef(rd_state->cfg, font_size_cfg, "%I64u", (U64)new_font_size);
+      }
+      ws->last_layout_scale = layout_scale;
+    }
+    if(backing_scale != ws->last_backing_scale)
+    {
+      fnt_reset();
+      ws->last_backing_scale = backing_scale;
     }
     
     //- rjf: commit position
@@ -6081,6 +6158,7 @@ rd_window_frame(void)
       
       // rjf: begin & push initial stack values
       ui_begin_build(ws->os, &ws->ui_events, &icon_info, ws->theme, &animation_info, rd_state->frame_dt, rd_state->frame_dt);
+      ui_set_active_scroll_bar_style(rd_setting_b32_from_name(str8_lit("overlay_scrollbars")) ? UI_ScrollBarStyle_Overlay : UI_ScrollBarStyle_Classic);
       ui_push_font(rd_font_from_slot(RD_FontSlot_Main));
       ui_push_font_size(top_level_font_size);
       ui_push_text_padding(floor_f32(ui_top_font_size()*0.3f));
@@ -7449,6 +7527,9 @@ rd_window_frame(void)
     //
     ProfScope("build top bar")
     {
+      B32 draw_custom_title_bar_controls = wm_window_should_draw_custom_title_bar_controls(ws->os);
+      F32 native_title_bar_left_padding = wm_window_native_title_bar_left_padding(ws->os);
+      B32 draw_self_menu_bar = !wm_application_menu_bar_is_native();
       wm_window_clear_custom_border_data(ws->os);
       wm_window_push_custom_edges(ws->os, window_edge_px);
       wm_window_push_custom_title_bar(ws->os, dim_2f32(top_bar_rect).y);
@@ -7465,10 +7546,15 @@ rd_window_frame(void)
         //- rjf: left column
         {
           ui_set_next_flags(UI_BoxFlag_Clip|UI_BoxFlag_ViewScrollX|UI_BoxFlag_ViewClamp);
+          ui_set_next_min_width(native_title_bar_left_padding);
           UI_WidthFill UI_NamedRow(str8_lit("###menu_bar"))
           {
             //- rjf: icon
-            UI_Padding(ui_em(0.5f, 1.f))
+            if(native_title_bar_left_padding > 0)
+            {
+              ui_spacer(ui_px(native_title_bar_left_padding, 1));
+            }
+            else UI_Padding(ui_em(0.5f, 1.f))
             {
               UI_PrefWidth(ui_px(dim_2f32(top_bar_rect).y - ui_top_font_size()*0.8f, 1.f))
                 UI_Column
@@ -7480,9 +7566,9 @@ rd_window_frame(void)
                 ui_image(texture, R_Tex2DSampleKind_Linear, r2f32p(0, 0, texture_dim.x, texture_dim.y), v4f32(1, 1, 1, 1), 0, str8_lit(""));
               }
             }
-            
+
             //- rjf: menu items
-            if(dim_2f32(top_bar_rect).x > ui_top_font_size()*60)
+            if(draw_self_menu_bar && dim_2f32(top_bar_rect).x > ui_top_font_size()*60)
             {
               ui_set_next_flags(UI_BoxFlag_DrawBackground);
               UI_PrefWidth(ui_children_sum(1)) UI_Row UI_PrefWidth(ui_text_dim(20, 1)) UI_GroupKey(menu_bar_group_key)
@@ -7541,6 +7627,7 @@ rd_window_frame(void)
                   {
                     rd_cmd_kind_info_table[RD_CmdKind_OpenWindow].string,
                     rd_cmd_kind_info_table[RD_CmdKind_CloseWindow].string,
+                    rd_cmd_kind_info_table[RD_CmdKind_MinimizeWindow].string,
                     rd_cmd_kind_info_table[RD_CmdKind_ToggleFullscreen].string,
                     {0},//-
                     rd_cmd_kind_info_table[RD_CmdKind_WindowSettings].string,
@@ -7549,6 +7636,7 @@ rd_window_frame(void)
                   {
                     'w',
                     'c',
+                    'm',
                     'f',
                     0,//-
                     's',
@@ -8060,9 +8148,10 @@ rd_window_frame(void)
               rd_cmd(RD_CmdKind_Exit);
             }
           }
-          
+
           // rjf: min/max/close buttons
-          UI_TagF("implicit")
+          if(draw_custom_title_bar_controls)
+            UI_TagF("implicit")
             UI_TagF("weak")
             UI_VisualMargin(ui_top_font_size()*0.5f)
             UI_CornerRadius(ui_top_font_size()*0.9f)
@@ -9931,7 +10020,7 @@ rd_window_frame(void)
             ellipses_raster_flags = box->display_fstrs.last->v.params.raster_flags;
           }
           max_x = (box->rect.x1-text_position.x);
-          ellipses_run = fnt_run_from_string(ellipses_font, ellipses_size, 0, box->tab_size, ellipses_raster_flags, str8_lit("..."));
+          ellipses_run = dr_fnt_run_from_string(ellipses_font, ellipses_size, 0, box->tab_size, ellipses_raster_flags, str8_lit("..."));
         }
         if(box->flags & UI_BoxFlag_HasFuzzyMatchRanges) UI_TagF("match")
         {
@@ -10637,7 +10726,7 @@ rd_code_color_slot_from_txt_token_kind_lookup_string(TXT_TokenKind kind, String8
     // rjf: try to map using asynchronous matching system
     if(!mapped && kind == TXT_TokenKind_Identifier)
     {
-      DI_Match match = di_match_from_string(string, 0, 0, DI_MatchFlag_AllSymbols|DI_MatchFlag_AllowOtherDebugInfos, di_key_zero(), 0);
+      DI_Match match = di_match_from_string(string, 0, 0, DI_MatchFlag_AllSymbols|DI_MatchFlag_AllowOtherDebugInfos, di_key_zero(), 0, 0);
       RDI_SectionKind section_kind = match.section_kind;
       mapped = 1;
       switch(section_kind)
@@ -11081,6 +11170,10 @@ rd_gather_auto_exprs(Arena *arena)
           
           // rjf: disassemble next instruction
           DASM_Inst inst = dasm_inst_from_code(scratch.arena, thread->arch, vaddr_range.min + off, str8_skip(slice.data, off), DASM_Syntax_Intel);
+          if(inst.size == 0)
+          {
+            break;
+          }
           next_off = off + inst.size;
           
           // rjf: gather locations from instruction
@@ -11486,6 +11579,184 @@ rd_next_view_cmd(RD_Cmd **cmd)
   return result;
 }
 
+internal void
+rd_wm_set_main_menu(void)
+{
+  Temp scratch = scratch_begin(0, 0);
+  local_persist B32 initialized = 0;
+  local_persist B32 last_native = 0;
+  local_persist CFG_Binding last_bindings[RD_CmdKind_COUNT] = {0};
+  B32 native = wm_application_menu_bar_is_native();
+  B32 changed = !initialized || native != last_native;
+  typedef struct RD_AppMenuItemSpec RD_AppMenuItemSpec;
+  struct RD_AppMenuItemSpec
+  {
+    B32 separator;
+    RD_CmdKind kind;
+  };
+  typedef struct RD_AppMenuSpec RD_AppMenuSpec;
+  struct RD_AppMenuSpec
+  {
+    String8 label;
+    U64 item_count;
+    RD_AppMenuItemSpec *items;
+  };
+
+#define RD_MenuCmd(k) {0, k}
+#define RD_MenuSep()  {1, RD_CmdKind_Null}
+  RD_AppMenuItemSpec file_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_Open),
+    RD_MenuCmd(RD_CmdKind_OpenSourceFileFromDebugInfo),
+    RD_MenuCmd(RD_CmdKind_OpenCrashDump),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_NewProject),
+    RD_MenuCmd(RD_CmdKind_OpenProject),
+    RD_MenuCmd(RD_CmdKind_OpenRecentProject),
+    RD_MenuCmd(RD_CmdKind_SaveProject),
+    RD_MenuCmd(RD_CmdKind_ProjectSettings),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_NewUser),
+    RD_MenuCmd(RD_CmdKind_OpenUser),
+    RD_MenuCmd(RD_CmdKind_SaveUser),
+    RD_MenuCmd(RD_CmdKind_UserSettings),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_Exit),
+  };
+  RD_AppMenuItemSpec window_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_OpenWindow),
+    RD_MenuCmd(RD_CmdKind_CloseWindow),
+    RD_MenuCmd(RD_CmdKind_MinimizeWindow),
+    RD_MenuCmd(RD_CmdKind_ToggleFullscreen),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_WindowSettings),
+  };
+  RD_AppMenuItemSpec panel_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_NewPanelUp),
+    RD_MenuCmd(RD_CmdKind_NewPanelDown),
+    RD_MenuCmd(RD_CmdKind_NewPanelRight),
+    RD_MenuCmd(RD_CmdKind_NewPanelLeft),
+    RD_MenuCmd(RD_CmdKind_ClosePanel),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_NextPanel),
+    RD_MenuCmd(RD_CmdKind_PrevPanel),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_TabBarTop),
+    RD_MenuCmd(RD_CmdKind_TabBarBottom),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_ResetToDefaultPanels),
+  };
+  RD_AppMenuItemSpec tab_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_OpenTab),
+    RD_MenuCmd(RD_CmdKind_CloseTab),
+    RD_MenuCmd(RD_CmdKind_DuplicateTab),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_MoveTabLeft),
+    RD_MenuCmd(RD_CmdKind_MoveTabRight),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_NextTab),
+    RD_MenuCmd(RD_CmdKind_PrevTab),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_TabSettings),
+  };
+  RD_AppMenuItemSpec targets_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_AddTarget),
+    RD_MenuCmd(RD_CmdKind_LaunchAndRun),
+    RD_MenuCmd(RD_CmdKind_LaunchAndStepInto),
+  };
+  RD_AppMenuItemSpec control_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_Run),
+    RD_MenuCmd(RD_CmdKind_KillAll),
+    RD_MenuCmd(RD_CmdKind_Restart),
+    RD_MenuCmd(RD_CmdKind_Halt),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_StepInto),
+    RD_MenuCmd(RD_CmdKind_StepOver),
+    RD_MenuCmd(RD_CmdKind_StepOut),
+    RD_MenuSep(),
+    RD_MenuCmd(RD_CmdKind_Attach),
+    RD_MenuCmd(RD_CmdKind_Detach),
+  };
+  RD_AppMenuItemSpec help_items[] =
+  {
+    RD_MenuCmd(RD_CmdKind_OpenPalette),
+  };
+  RD_AppMenuSpec specs[] =
+  {
+    {str8_lit_comp("File"),    ArrayCount(file_items),    file_items},
+    {str8_lit_comp("Window"),  ArrayCount(window_items),  window_items},
+    {str8_lit_comp("Panel"),   ArrayCount(panel_items),   panel_items},
+    {str8_lit_comp("Tab"),     ArrayCount(tab_items),     tab_items},
+    {str8_lit_comp("Targets"), ArrayCount(targets_items), targets_items},
+    {str8_lit_comp("Control"), ArrayCount(control_items), control_items},
+    {str8_lit_comp("Help"),    ArrayCount(help_items),    help_items},
+  };
+#undef RD_MenuSep
+#undef RD_MenuCmd
+
+  WM_MenuArray menu_array = {0};
+  menu_array.count = ArrayCount(specs);
+  menu_array.menus = push_array(scratch.arena, WM_Menu, menu_array.count);
+  for(U64 menu_idx = 0; menu_idx < menu_array.count; menu_idx += 1)
+  {
+    RD_AppMenuSpec *spec = &specs[menu_idx];
+    WM_Menu *menu = &menu_array.menus[menu_idx];
+    menu->label = spec->label;
+    menu->item_count = spec->item_count;
+    menu->items = push_array(scratch.arena, WM_MenuItem, menu->item_count);
+    for(U64 item_idx = 0; item_idx < menu->item_count; item_idx += 1)
+    {
+      RD_AppMenuItemSpec *item_spec = &spec->items[item_idx];
+      WM_MenuItem *item = &menu->items[item_idx];
+      if(item_spec->separator)
+      {
+        item->kind = WM_MenuItemKind_Separator;
+      }
+      else
+      {
+        RD_CmdKindInfo *info = &rd_cmd_kind_info_table[item_spec->kind];
+        item->kind = WM_MenuItemKind_Command;
+        item->command_name = info->string;
+        CFG_Binding binding = {0};
+        if(rd_state->key_map != 0)
+        {
+          CFG_KeyMapNodePtrList bindings = cfg_key_map_node_ptr_list_from_name(scratch.arena, rd_state->key_map, info->string);
+          if(bindings.first != 0)
+          {
+            binding = bindings.first->v->binding;
+            CFG_KeyMapNodePtrList owners = cfg_key_map_node_ptr_list_from_binding(scratch.arena, rd_state->key_map, binding);
+            if(owners.first != 0 && !str8_match(owners.first->v->name, info->string, 0))
+            {
+              MemoryZeroStruct(&binding);
+            }
+          }
+        }
+        changed |= !MemoryMatchStruct(&binding, &last_bindings[item_spec->kind]);
+        last_bindings[item_spec->kind] = binding;
+        item->shortcut_key = binding.key;
+        item->shortcut_modifiers = binding.modifiers;
+        item->label = rd_display_from_code_name(info->string);
+        if(item->label.size == 0)
+        {
+          item->label = info->string;
+        }
+      }
+    }
+  }
+  if(changed)
+  {
+    wm_set_main_menu(menu_array);
+    last_native = native;
+    initialized = 1;
+  }
+  scratch_end(scratch);
+}
+
 ////////////////////////////////
 //~ rjf: Main Layer Top-Level Calls
 
@@ -11507,6 +11778,7 @@ rd_init(CmdLine *cmdln)
   rd_state->quit_after_success = (cmd_line_has_flag(cmdln, s("quit_after_success")) ||
                                   cmd_line_has_flag(cmdln, s("q")));
   rd_state->override_focus_on_stop = (cmd_line_has_flag(cmdln, s("no_focus_on_stop")));
+  rd_state->mac_window_decorations = 1;
   rd_state->hidden_mode = cmd_line_has_flag(cmdln, s("hide_ui"));
   rd_state->user_path_arena = arena_alloc();
   rd_state->project_path_arena = arena_alloc();
@@ -11572,6 +11844,20 @@ rd_init(CmdLine *cmdln)
     for EachElement(idx, rd_name_schema_info_table)
     {
       MD_Node *schema = md_tree_from_string(rd_state->arena, rd_name_schema_info_table[idx].schema)->first;
+      // Resolve platform defaults in the schema so settings UI and commands agree.
+#if OS_MAC
+      {
+        for(MD_Node *setting = schema->first; !md_node_is_nil(setting); setting = setting->next)
+        {
+          MD_Node *default_tag = md_tag_from_string(setting, str8_lit("default"), 0);
+          MD_Node *mac_default_tag = md_tag_from_string(setting, str8_lit("default_mac"), 0);
+          if(!md_node_is_nil(default_tag->first) && !md_node_is_nil(mac_default_tag->first))
+          {
+            default_tag->first->string = mac_default_tag->first->string;
+          }
+        }
+      }
+#endif
       cfg_schema_table_insert(rd_state->arena, rd_state->cfg_schema_table, rd_name_schema_info_table[idx].name, schema);
     }
   }
@@ -11608,7 +11894,9 @@ rd_init(CmdLine *cmdln)
       }
     }
   }
-  
+
+  rd_wm_set_main_menu();
+
   // rjf: set up top-level config entity trees & tables
   {
     rd_state->cfg = cfg_state_alloc();
@@ -11746,9 +12034,11 @@ rd_init(CmdLine *cmdln)
       CFG_Node *exe    = cfg_node_new(rd_state->cfg, target, str8_lit("executable"));
       CFG_Node *args   = cfg_node_new(rd_state->cfg, target, str8_lit("arguments"));
       CFG_Node *wdir   = cfg_node_new(rd_state->cfg, target, str8_lit("working_directory"));
+      CFG_Node *enabled = cfg_node_new(rd_state->cfg, target, str8_lit("enabled"));
       cfg_node_new(rd_state->cfg, exe, executable_name_string);
       cfg_node_new(rd_state->cfg, args, arguments_string);
       cfg_node_new(rd_state->cfg, wdir, working_directory_string);
+      cfg_node_new(rd_state->cfg, enabled, str8_lit("1"));
       rd_cmd(RD_CmdKind_SelectTarget, .cfg = target->id);
     }
     scratch_end(scratch2);
@@ -12048,11 +12338,7 @@ rd_frame(void)
       
       // rjf: unpack debug info config
       CFG_Node *di = n->v;
-      String8 path = rd_path_from_cfg(di);
-      CFG_Node *di_timestamp = cfg_node_child_from_string(di, str8_lit("timestamp"));
-      U64 timestamp = 0;
-      try_u64_from_str8_c_rules(di_timestamp->first->string, &timestamp);
-      DI_Key key = di_key_from_path_timestamp(path, timestamp);
+      DI_Key key = rd_dbgi_key_from_cfg(di);
       
       // rjf: touch in cache
       U64 hash = u64_hash_from_str8(str8_struct(&key));
@@ -12344,6 +12630,13 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: bind change
   //
+  for(WM_Event *event = events.first; event != 0; event = event->next)
+  {
+    if(event->kind == WM_EventKind_MenuOpen)
+    {
+      rd_state->bind_change_active = 0;
+    }
+  }
   if(!rd_state->popup_active && rd_state->bind_change_active)
   {
     if(wm_key_press(&events, wm_window_zero(), 0, WM_Key_Esc))
@@ -12357,8 +12650,9 @@ rd_frame(void)
       cfg_node_release(rd_state->cfg, cfg_node_from_id(rd_state->bind_change_binding_id));
       rd_state->bind_change_active = 0;
     }
-    for(WM_Event *event = events.first, *next = 0; event != 0; event = next)
+    for(WM_Event *event = events.first, *next = 0; event != 0 && rd_state->bind_change_active; event = next)
     {
+      next = event->next;
       if(event->kind == WM_EventKind_Press &&
          event->key != WM_Key_Esc &&
          event->key != WM_Key_Delete &&
@@ -12366,6 +12660,7 @@ rd_frame(void)
          event->key != WM_Key_RightMouseButton &&
          event->key != WM_Key_MiddleMouseButton &&
          event->key != WM_Key_Ctrl &&
+         event->key != WM_Key_Cmd &&
          event->key != WM_Key_Alt &&
          event->key != WM_Key_Shift)
       {
@@ -12381,6 +12676,7 @@ rd_frame(void)
         cfg_node_new(rd_state->cfg, binding, rd_state->bind_change_cmd_name);
         cfg_node_new(rd_state->cfg, binding, wm_key_cfg_name_table[event->key]);
         if(event->modifiers & WM_Modifier_Ctrl)  { cfg_node_new(rd_state->cfg, binding, str8_lit("ctrl")); }
+        if(event->modifiers & WM_Modifier_Cmd)   { cfg_node_new(rd_state->cfg, binding, str8_lit("cmd")); }
         if(event->modifiers & WM_Modifier_Shift) { cfg_node_new(rd_state->cfg, binding, str8_lit("shift")); }
         if(event->modifiers & WM_Modifier_Alt)   { cfg_node_new(rd_state->cfg, binding, str8_lit("alt")); }
         U32 codepoint = wm_codepoint_from_modifiers_and_key(event->modifiers, event->key);
@@ -12400,6 +12696,32 @@ rd_frame(void)
     rd_state->key_map = cfg_key_map_from_cfg(rd_frame_arena());
   }
   
+  //////////////////////////////
+  //////////////////////////////
+  //- apply window manager preferences from config
+  //
+  {
+    local_persist B32 initialized = 0;
+    local_persist B32 last_mac_window_decorations = 0;
+    local_persist B32 last_mac_native_menu_bar = 0;
+    B32 mac_window_decorations = rd_state->mac_window_decorations;
+    B32 mac_native_menu_bar = rd_state->mac_native_menu_bar;
+    if(!initialized || last_mac_window_decorations != mac_window_decorations)
+    {
+      wm_set_preferred_window_decorations(mac_window_decorations);
+      last_mac_window_decorations = mac_window_decorations;
+    }
+    if(!initialized || last_mac_native_menu_bar != mac_native_menu_bar)
+    {
+      wm_set_preferred_native_menu_bar(mac_native_menu_bar);
+      last_mac_native_menu_bar = mac_native_menu_bar;
+    }
+    initialized = 1;
+  }
+#if OS_MAC
+  rd_wm_set_main_menu();
+#endif
+
   //////////////////////////////
   //- rjf: consume events
   //
@@ -12437,8 +12759,26 @@ rd_frame(void)
         rd_cmd(RD_CmdKind_Exit);
       }
       
+      if(!take && event->kind == WM_EventKind_MenuCommand && event->string.size != 0)
+      {
+        take = 1;
+        if(ws != &rd_nil_window_state && str8_match(event->string, str8_lit("window_close_menu"), 0))
+        {
+          UI_State *last_ui = ui_get_selected_state();
+          ui_select_state(ws->ui);
+          UI_Key close_ctx_menu_key = ui_key_from_stringf(ui_key_zero(), "###close_ctx_menu");
+          ui_ctx_menu_open(close_ctx_menu_key, ui_key_zero(), event->pos);
+          ui_select_state(last_ui);
+        }
+        else
+        {
+          rd_cmd(RD_CmdKind_RunCommand, .cmd_name = event->string);
+        }
+        rd_request_frame();
+      }
+
       //- rjf: try menu bar operations
-      if(rd_state->alt_menu_bar_enabled && wm_window_is_focused(ws->os))
+      if(rd_state->alt_menu_bar_enabled && wm_window_is_focused(ws->os) && !wm_application_menu_bar_is_native())
       {
         if(!take && event->kind == WM_EventKind_Press && event->key == WM_Key_Alt && event->modifiers == 0 && event->is_repeat == 0)
         {
@@ -12494,7 +12834,22 @@ rd_frame(void)
               }
             }
             rd_cmd(RD_CmdKind_RunCommand, .cmd_name = cmd_name);
-            wm_text(&events, event->window, hit_char);
+            // Prefer text attached to this key press over a layout-independent guess.
+            B32 took_key_text = 0;
+            for(WM_Event *text = event->next, *text_next = 0;
+                text != 0 && text->kind == WM_EventKind_Text &&
+                text->key != WM_Key_Null && text->key == event->key &&
+                wm_window_match(text->window, event->window);
+                text = text_next)
+            {
+              text_next = text->next;
+              wm_eat_event(&events, text);
+              took_key_text = 1;
+            }
+            if(!took_key_text)
+            {
+              wm_text(&events, event->window, hit_char);
+            }
             next = event->next;
             take = 1;
             if(event->modifiers & WM_Modifier_Alt)
@@ -12542,8 +12897,10 @@ rd_frame(void)
   //////////////////////////////
   //- rjf: loop - consume events in core, tick engine, and repeat
   //
-  D_Handle find_thread_retry = {0};
+  RD_Regs *find_thread_retry = 0;
   RD_Cmd *cmd = 0;
+  String8Node *debug_snapshot_output = 0;
+  String8Node *debug_eval_output = 0;
   ProfScope("loop - consume events in core, tick engine, and repeat") for(U64 cmd_process_loop_idx = 0; cmd_process_loop_idx < 3; cmd_process_loop_idx += 1)
   {
     ////////////////////////////
@@ -12565,15 +12922,28 @@ rd_frame(void)
     U64 dbg_infos_count = 0;
     {
       CFG_NodePtrList dbg_infos = cfg_node_top_level_list_from_string(scratch.arena, str8_lit("debug_info"));
-      for EachNode(n, CFG_NodePtrNode, dbg_infos.first)
+      D_EntityArray modules = d_entity_array_from_kind(D_EntityKind_Module);
+      CFG_NodePtrNode *cfg_node = dbg_infos.first;
+      for(U64 idx = 0; idx < dbg_infos.count + modules.count; idx += 1)
       {
-        CFG_Node *di = n->v;
-        if(rd_cfg_is_project_filtered(di)) { continue; }
-        String8 path = rd_path_from_cfg(di);
-        CFG_Node *timestamp_node = cfg_node_child_from_string(di, str8_lit("timestamp"));
-        U64 timestamp = 0;
-        try_u64_from_str8_c_rules(timestamp_node->first->string, &timestamp);
-        DI_Key key = di_key_from_path_timestamp(path, timestamp);
+        String8 path = {0};
+        DI_Key key = {0};
+        if(idx < dbg_infos.count)
+        {
+          CFG_Node *di = cfg_node->v;
+          cfg_node = cfg_node->next;
+          if(rd_cfg_is_project_filtered(di)) { continue; }
+          path = rd_path_from_cfg(di);
+          key = rd_dbgi_key_from_cfg(di);
+        }
+        else
+        {
+          D_Entity *module = modules.v[idx - dbg_infos.count];
+          D_Entity *dbg_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
+          path = dbg_path->string;
+          key = d_dbgi_key_from_debug_info_path(dbg_path);
+        }
+        if(path.size == 0) { continue; }
         U64 hash = u64_hash_from_str8(str8_struct(&key));
         U64 slot_idx = hash%dbg_info_slots_count;
         DbgInfoNode *node = 0;
@@ -12716,6 +13086,7 @@ rd_frame(void)
       ctx->space_gen   = rd_eval_space_gen;
       ctx->space_read  = rd_eval_space_read;
       ctx->space_write = rd_eval_space_write;
+      ctx->tls_vaddr_from_platform_vaddr = rd_tls_vaddr_from_platform_vaddr;
     }
     e_select_base_ctx(eval_base_ctx);
     
@@ -13623,6 +13994,8 @@ rd_frame(void)
     // but cannot evaluate before this point, so we need to prep for next frame
     //
     rd_state->alt_menu_bar_enabled = rd_setting_b32_from_name(s("focus_menu_bar_with_alt"));
+    rd_state->mac_window_decorations = rd_setting_b32_from_name(s("mac_window_decorations"));
+    rd_state->mac_native_menu_bar = rd_setting_b32_from_name(s("mac_native_menu_bar"));
     rd_state->use_default_stl_type_views = rd_setting_b32_from_name(s("use_default_stl_type_views"));
     rd_state->use_default_ue_type_views = rd_setting_b32_from_name(s("use_default_ue_type_views"));
     rd_state->auto_download_debug_info = rd_setting_b32_from_name(s("auto_download_debug_info"));
@@ -13639,13 +14012,17 @@ rd_frame(void)
     ////////////////////////////
     //- rjf: do installation/uninstallation of app
     //
-    B32 installed = rd_setting_b32_from_name(s("install_to_system"));
-    B32 last_installed = rd_state->installed;
-    if(installed != last_installed)
+#if !OS_MAC
     {
-      sh_install_or_uninstall_self(1, installed);
-      rd_state->installed = installed;
+      B32 installed = rd_setting_b32_from_name(s("install_to_system"));
+      B32 last_installed = rd_state->installed;
+      if(installed != last_installed)
+      {
+        sh_install_or_uninstall_self(1, installed);
+        rd_state->installed = installed;
+      }
     }
+#endif
     
     ////////////////////////////
     //- rjf: send update check if needed
@@ -14163,6 +14540,32 @@ rd_frame(void)
             String8 state = str8_list_join(rd_state->cmd_output_arena, &state_parts, 0);
             str8_list_push(rd_state->cmd_output_arena, &rd_state->cmd_outputs, state);
           }break;
+          case RD_CmdKind_DebugSnapshot:
+          {
+            String8 snapshot = rd_debug_snapshot(rd_state->cmd_output_arena);
+            // The engine-settling loop can revisit this query. Keep one reply,
+            // replacing its contents with the latest observation on each pass.
+            if(debug_snapshot_output == 0)
+            {
+              str8_list_push(rd_state->cmd_output_arena, &rd_state->cmd_outputs, str8_zero());
+              debug_snapshot_output = rd_state->cmd_outputs.last;
+            }
+            rd_state->cmd_outputs.total_size -= debug_snapshot_output->string.size;
+            debug_snapshot_output->string = snapshot;
+            rd_state->cmd_outputs.total_size += snapshot.size;
+          }break;
+          case RD_CmdKind_DebugEval:
+          {
+            String8 result = rd_debug_eval(rd_state->cmd_output_arena, rd_regs()->expr);
+            if(debug_eval_output == 0)
+            {
+              str8_list_push(rd_state->cmd_output_arena, &rd_state->cmd_outputs, str8_zero());
+              debug_eval_output = rd_state->cmd_outputs.last;
+            }
+            rd_state->cmd_outputs.total_size -= debug_eval_output->string.size;
+            debug_eval_output->string = result;
+            rd_state->cmd_outputs.total_size += result.size;
+          }break;
           case RD_CmdKind_Eval:
           {
             // TODO(rjf): to use this for evaluation testing, we need some way to temporarily
@@ -14318,6 +14721,14 @@ rd_frame(void)
               cfg_node_release(rd_state->cfg, wcfg);
             }
           }break;
+          case RD_CmdKind_MinimizeWindow:
+          {
+            RD_WindowState *ws = rd_window_state_from_cfg(cfg_node_from_id(rd_regs()->window));
+            if(ws != &rd_nil_window_state)
+            {
+              wm_window_set_minimized(ws->os, 1);
+            }
+          }break;
           case RD_CmdKind_ToggleFullscreen:
           {
             CFG_Node *wcfg = cfg_node_from_id(rd_regs()->window);
@@ -14368,14 +14779,26 @@ rd_frame(void)
               cfg_node_release(rd_state->cfg, n->v);
             }
             CFG_Node *keybindings = cfg_node_new(rd_state->cfg, user, str8_lit("keybindings"));
-            for EachElement(idx, rd_default_binding_table)
+            for(U64 idx = 0; idx < ArrayCount(rd_default_binding_table) + OS_MAC*ArrayCount(rd_mac_extra_binding_table); idx += 1)
             {
-              String8 name = rd_default_binding_table[idx].string;
-              CFG_Binding binding = rd_default_binding_table[idx].binding;
+              String8 name;
+              CFG_Binding binding;
+              if(idx < ArrayCount(rd_default_binding_table))
+              {
+                name = rd_default_binding_table[idx].string;
+                binding = rd_binding_from_default(name, rd_default_binding_table[idx].binding, OS_MAC);
+              }
+              else
+              {
+                U64 mac_idx = idx - ArrayCount(rd_default_binding_table);
+                name = rd_mac_extra_binding_table[mac_idx].string;
+                binding = rd_mac_extra_binding_table[mac_idx].binding;
+              }
               CFG_Node *binding_root = cfg_node_new(rd_state->cfg, keybindings, str8_zero());
               cfg_node_new(rd_state->cfg, binding_root, name);
               cfg_node_new(rd_state->cfg, binding_root, wm_key_cfg_name_table[binding.key]);
               if(binding.modifiers & WM_Modifier_Ctrl)  {cfg_node_newf(rd_state->cfg, binding_root, "ctrl");}
+              if(binding.modifiers & WM_Modifier_Cmd)   {cfg_node_newf(rd_state->cfg, binding_root, "cmd");}
               if(binding.modifiers & WM_Modifier_Shift) {cfg_node_newf(rd_state->cfg, binding_root, "shift");}
               if(binding.modifiers & WM_Modifier_Alt)   {cfg_node_newf(rd_state->cfg, binding_root, "alt");}
             }
@@ -15802,6 +16225,8 @@ rd_frame(void)
           //- rjf: thread finding
           case RD_CmdKind_FindThread:
           {
+            // A newer navigation request replaces any retry from this pass.
+            find_thread_retry = 0;
             Access *access = access_open();
             
             //- rjf: unpack thread info
@@ -15849,18 +16274,16 @@ rd_frame(void)
               }
               else
               {
-                ARCH_Info *arch_info = arch_info_from_arch(thread->arch);
                 for(U64 frame_idx = 0; frame_idx < unwind.frames.count; frame_idx += 1)
                 {
-                  void *regs = unwind.frames.v[frame_idx].regs;
-                  U64 ip_vaddr = arch_ip_from_reg_block(arch_info, regs);
+                  U64 ip_vaddr = unwind.frames.v[frame_idx].lookup_vaddr;
                   D_Entity *module = d_module_from_process_vaddr(process, ip_vaddr);
                   U64 ip_voff = d_voff_from_vaddr(module, ip_vaddr);
                   D_Entity *debug_info_path = d_entity_child_from_kind(module, D_EntityKind_DebugInfoPath);
                   DI_Key dbgi_key = d_dbgi_key_from_debug_info_path(debug_info_path);
                   String8 dbgi_path = debug_info_path->string;
                   D_LineList lines = d_lines_from_dbgi_key_path_voff(scratch.arena, dbgi_key, dbgi_path, ip_voff);
-                  if(lines.count != 0)
+                  if(d_line_list_has_source(&lines))
                   {
                     rip_vaddr = ip_vaddr;
                     unwind_index = frame_idx;
@@ -15895,7 +16318,7 @@ rd_frame(void)
             B32 missing_rip   = (rip_vaddr == 0);
             B32 dbgi_missing  = (di_key_match(di_key_zero(), dbgi_key));
             B32 dbgi_pending  = !dbgi_missing && rdi == &rdi_parsed_nil;
-            B32 has_line_info = (line.voff_range.max != 0);
+            B32 has_line_info = d_line_has_source(&line);
             B32 has_module    = (module != &d_entity_nil);
             B32 has_dbg_info  = has_module && !dbgi_missing;
             
@@ -15912,8 +16335,8 @@ rd_frame(void)
               if(!dbgi_pending && (has_line_info || has_module))
               {
                 rd_cmd(RD_CmdKind_FindCodeLocation,
-                       .file_path    = line.file_path,
-                       .line_num     = (U64)line.pt.line,
+                       .file_path    = has_line_info ? line.file_path : str8_zero(),
+                       .line_num     = has_line_info ? (U64)line.pt.line : 0,
                        .column_num   = (U64)line.pt.column,
                        .process      = process->handle,
                        .voff         = rip_voff,
@@ -15937,9 +16360,10 @@ rd_frame(void)
             }
             
             // rjf: retry on stopped, pending debug info
-            if(!d_ctrl_targets_running() && (dbgi_pending || missing_rip || waiting_on_unwind))
+            if(thread->kind == D_EntityKind_Thread && !d_ctrl_targets_running() &&
+               (dbgi_pending || missing_rip || waiting_on_unwind))
             {
-              find_thread_retry = thread->handle;
+              find_thread_retry = rd_regs_copy(scratch.arena, rd_regs());
             }
             access_close(access);
           }break;
@@ -15975,11 +16399,11 @@ rd_frame(void)
                 DI_Match match = {0};
                 if(match.idx == 0)
                 {
-                  match = di_match_from_string(name, 0, 0, DI_MatchFlag_AllowOtherDebugInfos|DI_MatchFlag_AllSymbols, e_base_ctx->primary_dbg_info->dbgi_key, rd_state->frame_eval_memread_endt_us);
+                  match = di_match_from_string(name, 0, 0, DI_MatchFlag_AllowOtherDebugInfos|DI_MatchFlag_AllSymbols, e_base_ctx->primary_dbg_info->dbgi_key, rd_state->frame_eval_memread_endt_us, 0);
                 }
                 if(match.idx == 0)
                 {
-                  match = di_match_from_string(name, 0, 0, DI_MatchFlag_AllowOtherDebugInfos|DI_MatchFlag_AllSymbols, di_key_zero(), rd_state->frame_eval_memread_endt_us);
+                  match = di_match_from_string(name, 0, 0, DI_MatchFlag_AllowOtherDebugInfos|DI_MatchFlag_AllSymbols, di_key_zero(), rd_state->frame_eval_memread_endt_us, 0);
                 }
                 if(match.section_kind == RDI_SectionKind_Procedures)
                 {
@@ -16091,6 +16515,7 @@ rd_frame(void)
           //- rjf: snap-to-code-location
           case RD_CmdKind_FindCodeLocation:
           {
+            find_thread_retry = 0;
             // NOTE(rjf): This command is where a lot of high-level flow things
             // in the debugger come together. It's that codepath that runs any
             // time a source code location is clicked in the UI, when a thread
@@ -16910,6 +17335,12 @@ rd_frame(void)
 #undef Opt
               }
               
+              RD_ViewState *vs = rd_view_state_from_cfg(view);
+              String8 current_query_cmd_name = cmd->first->string;
+              B32 same_query = str8_match(current_query_cmd_name, cmd_name, 0);
+              B32 focus_query = (!is_floating && !rd_setting_b32_from_name(s("repeat_query_closes_input")));
+              B32 reactivate_query = (focus_query && same_query && vs->query_is_open);
+
               // rjf: choose initial input string
               String8 initial_input = {0};
               if(cmd_name.size != 0)
@@ -16926,20 +17357,18 @@ rd_frame(void)
                   initial_input = current_path_string;
                   initial_input = push_str8f(scratch.arena, "%S/", initial_input);
                 }
-                else if(cmd_kind_info->query.flags & RD_QueryFlag_KeepOldInput)
+                else if(reactivate_query || cmd_kind_info->query.flags & RD_QueryFlag_KeepOldInput)
                 {
                   initial_input = input->first->string;
                 }
               }
               
               // rjf: build query state
-              String8 current_query_cmd_name = cmd->first->string;
               cfg_node_new_replace(rd_state->cfg, input, initial_input);
               cfg_node_new_replace(rd_state->cfg, cmd, cmd_name);
-              RD_ViewState *vs = rd_view_state_from_cfg(view);
               if(cmd_name.size != 0)
               {
-                if(!vs->query_is_open && cmd_kind_info->query.flags & RD_QueryFlag_SelectOldInput)
+                if(reactivate_query || (!vs->query_is_open && cmd_kind_info->query.flags & RD_QueryFlag_SelectOldInput))
                 {
                   vs->query_cursor = input->first->string.size;
                   vs->query_mark = 0;
@@ -16949,7 +17378,7 @@ rd_frame(void)
                   vs->query_cursor = input->first->string.size;
                   vs->query_mark = vs->query_cursor;
                 }
-                if(!str8_match(current_query_cmd_name, cmd_name, 0))
+                if(focus_query || !same_query)
                 {
                   vs->query_is_open = 1;
                 }
@@ -17224,7 +17653,7 @@ rd_frame(void)
           }break;
           case RD_CmdKind_AddAddressBreakpoint:
           {
-            rd_cmd(RD_CmdKind_AddBreakpoint, .file_path = str8_zero(), .do_lister = 1);
+            rd_cmd(RD_CmdKind_AddBreakpoint, .file_path = str8_zero(), .expr = rd_regs()->expr, .vaddr = rd_regs()->vaddr, .do_lister = 1);
           }break;
           case RD_CmdKind_AddFunctionBreakpoint:
           {
@@ -17624,14 +18053,15 @@ rd_frame(void)
                   case WM_EventKind_FileDrop:  {kind = UI_EventKind_FileDrop;}break;
                 }
               }
-              ui_event.kind         = kind;
-              ui_event.key          = wm_event->key;
-              ui_event.modifiers    = wm_event->modifiers;
-              ui_event.string       = wm_event->character ? str8_from_32(ui_build_arena(), str32(&wm_event->character, 1)) : str8_zero();
-              ui_event.paths        = str8_list_copy(ui_build_arena(), &wm_event->strings);
-              ui_event.pos          = wm_event->pos;
-              ui_event.delta_2f32   = wm_event->delta;
-              ui_event.timestamp_us = wm_event->timestamp_us;
+              ui_event.kind              = kind;
+              ui_event.key               = wm_event->key;
+              ui_event.modifiers         = wm_event->modifiers;
+              ui_event.string            = wm_event->character ? str8_from_32(ui_build_arena(), str32(&wm_event->character, 1)) : str8_zero();
+              ui_event.paths             = str8_list_copy(ui_build_arena(), &wm_event->strings);
+              ui_event.pos               = wm_event->pos;
+              ui_event.delta_2f32        = wm_event->delta;
+              ui_event.scroll_is_precise = wm_event->scroll_is_precise;
+              ui_event.timestamp_us      = wm_event->timestamp_us;
               ui_event_list_push(scratch.arena, &ws->ui_events, &ui_event);
             }
           }break;
@@ -17639,7 +18069,29 @@ rd_frame(void)
           //- rjf: debug control context management operations
           case RD_CmdKind_SelectEntity:
           {
-            rd_cmd(RD_CmdKind_SelectThread, .thread = rd_regs()->ctrl_entity);
+            D_Entity *entity = d_entity_from_handle(rd_regs()->ctrl_entity);
+            if(entity->kind == D_EntityKind_Thread)
+            {
+              rd_cmd(RD_CmdKind_SelectThread, .thread = entity->handle);
+            }
+            else if(entity->kind == D_EntityKind_Process)
+            {
+              D_Entity *thread = d_entity_child_from_kind(entity, D_EntityKind_Thread);
+              if(thread != &d_entity_nil)
+              {
+                rd_cmd(RD_CmdKind_SelectThread, .thread = thread->handle);
+              }
+              else
+              {
+                D_Entity *machine = d_entity_ancestor_from_kind(entity, D_EntityKind_Server);
+                rd_state->base_regs.v.unwind_count = 0;
+                rd_state->base_regs.v.inline_depth = 0;
+                rd_state->base_regs.v.thread  = d_handle_zero();
+                rd_state->base_regs.v.module  = d_handle_zero();
+                rd_state->base_regs.v.process = entity->handle;
+                rd_state->base_regs.v.server = machine->handle;
+              }
+            }
           }break;
           case RD_CmdKind_SelectThread:
           {
@@ -18532,6 +18984,10 @@ rd_frame(void)
           }
         }break;
         case D_EventKind_EndProc:
+        rd_state->ipc_process_end_sequence += 1;
+        rd_state->ipc_process_end_id = evt->os_id;
+        rd_state->ipc_process_end_code = evt->u64_code;
+        rd_state->ipc_process_end_has_exit_code = (evt->cause == D_EventCause_Finished);
         if(rd_state->quit_after_success)
         {
           D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
@@ -18736,14 +19192,6 @@ rd_frame(void)
   }
   
   //////////////////////////////
-  //- rjf: retry find-thread
-  //
-  if(!d_handle_match(d_handle_zero(), find_thread_retry))
-  {
-    rd_cmd(RD_CmdKind_FindThread, .thread = find_thread_retry);
-  }
-  
-  //////////////////////////////
   //- rjf: update window titles
   //
   if(rd_state->frame_depth == 1)
@@ -18809,6 +19257,18 @@ rd_frame(void)
     }
   }
   
+  //////////////////////////////
+  //- rjf: retry find-thread
+  //
+  // Retry only after rotation: commands queued before it have already missed
+  // core processing and are read only by views. Keep the original frame and
+  // auto-unwind policy instead of inheriting whichever view was last active.
+  if(rd_state->frame_depth == 1 && find_thread_retry != 0 && !d_ctrl_targets_running())
+  {
+    rd_push_cmd(rd_cmd_kind_info_table[RD_CmdKind_FindThread].string, find_thread_retry);
+    rd_request_frame();
+  }
+
   //////////////////////////////
   //- rjf: compute all ambiguous paths from view titles
   //

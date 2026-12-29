@@ -559,7 +559,6 @@ rd_title_fstrs_from_ctrl_entity(Arena *arena, D_Entity *entity, B32 include_extr
     Access *access = access_open();
     D_Entity *process = d_entity_ancestor_from_kind(entity, D_EntityKind_Process);
     Arch arch = entity->arch;
-    ARCH_Info *arch_info = arch_info_from_arch(entity->arch);
     B32 call_stack_high_priority = d_handle_match(entity->handle, rd_base_regs()->thread);
     D_CallStack call_stack = d_call_stack_from_thread(access, entity->handle, call_stack_high_priority, call_stack_high_priority ? rd_state->frame_eval_memread_endt_us : 0);
     B32 did_first_in_main_module = 0;
@@ -573,7 +572,7 @@ rd_title_fstrs_from_ctrl_entity(Arena *arena, D_Entity *entity, B32 include_extr
       D_CallStackFrame *f = &call_stack.frames[call_stack.frames_count - 1 - idx];
       if(f->inline_depth == 0)
       {
-        U64 rip_vaddr = arch_ip_from_reg_block(arch_info, f->regs);
+        U64 rip_vaddr = f->lookup_vaddr;
         D_Entity *module = d_module_from_process_vaddr(process, rip_vaddr);
         if(did_first_in_main_module || module == first_module)
         {
@@ -1301,7 +1300,7 @@ internal UI_BOX_CUSTOM_DRAW(rd_bp_box_draw_extensions)
   {
     Temp scratch = scratch_begin(0, 0);
     Vec4F32 color = ui_color_from_name(str8_lit("text"));
-    FNT_Run run = fnt_run_from_string(rd_font_from_slot(RD_FontSlot_Code), box->font_size*0.8f, 0, 0, FNT_RasterFlag_Smooth, str8_lit("if"));
+    FNT_Run run = dr_fnt_run_from_string(rd_font_from_slot(RD_FontSlot_Code), box->font_size*0.8f, 0, 0, FNT_RasterFlag_Smooth, str8_lit("if"));
     Vec2F32 p = center_2f32(box->rect);
     p.x -= run.dim.x*0.5f;
     p.y += run.descent;
@@ -1328,7 +1327,7 @@ internal UI_BOX_CUSTOM_DRAW(rd_bp_box_draw_extensions)
   {
     Temp scratch = scratch_begin(0, 0);
     Vec4F32 color = ui_color_from_name(str8_lit("breakpoint"));
-    FNT_Run run = fnt_run_from_string(rd_font_from_slot(RD_FontSlot_Icons), box->font_size*0.95f, 0, 0, FNT_RasterFlag_Smooth, str8_lit("x"));
+    FNT_Run run = dr_fnt_run_from_string(rd_font_from_slot(RD_FontSlot_Icons), box->font_size*0.95f, 0, 0, FNT_RasterFlag_Smooth, str8_lit("x"));
     Vec2F32 box_dim = dim_2f32(box->rect);
     Vec2F32 p = center_2f32(box->rect);
     p.x += box_dim.x*0.1f;

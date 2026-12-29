@@ -299,11 +299,19 @@ RD_VocabTable:
         'background_blur': bool,
       
       //- rjf: appearance settings
+      @default(0) @display_name('Overlay Scrollbars') @description("Draws scrollbars over list, table, source, disassembly, and memory contents without reserving a gutter.")
+        'overlay_scrollbars': bool,
       @default(1) @display_name('Drop Shadows') @description("Controls whether or not drop shadows are drawn.")
         'drop_shadows': bool,
       @default(1.f) @display_name('Rounded Corner Amount') @description("Controls the degree to which UI corners are rounded.")
         'rounded_corner_amount': @range[0, 1] f32,
       
+      //- mac window settings
+      @platform('mac') @default(1) @display_name('Native Window Decorations') @description("Shows native traffic lights in custom window title bars.")
+        'mac_window_decorations': bool,
+      @platform('mac') @default(0) @display_name('Native Menu Bar') @description("Uses the macOS menu bar instead of RAD's per-window menu.")
+        'mac_native_menu_bar': bool,
+
       //- rjf: code formatting settings
       @default(2) @display_name('User Tab Width') 'tab_width': @range[1, 32] u64,
       
@@ -315,6 +323,10 @@ RD_VocabTable:
       @default(0) @display_name('Use Native File System Dialog') @description("Uses the operating system's file system dialog box, rather than the debugger's built-in UI.")
         'use_native_file_system_dialog': bool,
       
+      //- query activation
+      @default(1) @default_mac(0) @display_name('Repeated Query Command Closes Input') @description("Repeating Search, Go to Line, or Go to Address closes its input. When disabled, repeating the command focuses the input and selects its text.")
+        'repeat_query_closes_input': bool,
+
       //- rjf: transient tabs
       @default(1) @display_name('Transient Tabs') @description("When snapping to source code locations, opens new files in a 'transient' tab if they are not already open. Transient tabs are replaced on subsequent snaps automatically.")
         'transient_tabs': bool,
@@ -336,7 +348,7 @@ RD_VocabTable:
         'check_for_updates': bool,
       
       //- rjf: system installation
-      @display_name('Install To System') @description("Controls whether or not associated installation files are created on the system, for tighter integration with the operating system shell.") 'install_to_system': bool,
+      @platform('windows', 'linux') @display_name('Install To System') @description("Controls whether or not associated installation files are created on the system, for tighter integration with the operating system shell.") 'install_to_system': bool,
     }
     ```
   }
@@ -1051,6 +1063,8 @@ RD_CmdTable:    //               |   |        |              |                  
   //- rjf: external drivers
   {RunExternalDriverTextCommand   0   0        0              ""                                               Null               0  0  0  0  0  0  0                                                                  Null                  "run_ext_driver_text_command"                               "Run External Driver Text Command"            ""                                                                                                                 ""                               ""                                                                                                                                      }
   {State                          0   0        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Null                  "state"                                                     "State"                                       ""                                                                                                                 ""                               ""                                                                                                                                      }
+  {DebugSnapshot                  0   0        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Null                  "debug_snapshot"                                            "Debug Snapshot"                              ""                                                                                                                 ""                               ""                                                                                                                                      }
+  {DebugEval                      0   0        1              ""                                               Expr               0  0  0  0  0  0  0                                                                  Null                  "debug_eval"                                                "Debug Eval"                                  ""                                                                                                                 ""                               ""                                                                                                                                      }
   {Eval                           0   0        1              ""                                               Expr               0  0  0  0  0  0  0                                                                  Null                  "eval"                                                      "Eval"                                        ""                                                                                                                 ""                               ""                                                                                                                                      }
   {LineFromVAddr                  0   0        1              ""                                               Vaddr              0  0  0  0  0  0  0                                                                  Null                  "line_from_vaddr"                                           "Line From Virtual Address"                   ""                                                                                                                 ""                               ""                                                                                                                                      }
   {HideUI                         0   0        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Null                  "hide_ui"                                                   "Hide UI"                                     ""                                                                                                                 ""                               ""                                                                                                                                      }
@@ -1077,6 +1091,7 @@ RD_CmdTable:    //               |   |        |              |                  
   {OpenWindow                     0   1        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Window                "open_window"                                               "Open New Window"                             "Opens a new window."                                                                                              ""                               ""                                                                                                                                      }
   {WindowSettings                 0   1        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Gear                  "window_settings"                                           "Window Settings"                             "Opens settings for a window."                                                                                     ""                               ""                                                                                                                                      }
   {CloseWindow                    0   1        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Window                "close_window"                                              "Close Window"                                "Closes an opened window."                                                                                         ""                               ""                                                                                                                                      }
+  {MinimizeWindow                 0   1        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Window                "minimize_window"                                           "Minimize Window"                             "Minimizes the active window."                                                                                     ""                               ""                                                                                                                                      }
   {ToggleFullscreen               0   1        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Window                "toggle_fullscreen"                                         "Toggle Fullscreen"                           "Toggles fullscreen view on the active window."                                                                    ""                               ""                                                                                                                                      }
   {BringToFront                   0   0        1              ""                                               Null               0  0  0  0  0  0  0                                                                  Window                "bring_to_front"                                            "Bring To Front"                              "Brings all windows to the front, and focuses the most recently focused window."                                   "top"                            ""                                                                                                                                      }
   

@@ -7,10 +7,9 @@ packaged along with debugger releases, or within the `build` folder after a
 local copy has been built. You can find pre-built release binaries
 [here](https://github.com/EpicGames/raddebugger/releases)._
 
-The RAD Debugger is a native, user-mode, multi-process, graphical debugger. It
-currently only supports local-machine x64 debugging on both Windows and Linux
-(although Linux support is still very early). We plan to expand support to
-other architectures, and to implement remote and multi-machine debugging.
+The RAD Debugger is a native, user-mode, multi-process, graphical debugger.
+This fork adds a macOS port for Apple silicon and Intel Macs alongside the
+upstream Windows and Linux builds.
 
 The debugger is currently in *ALPHA*. In order to get the debugger
 bullet-proof, it'd greatly help out if you submitted the issues you find
@@ -84,9 +83,28 @@ A benchmark of the linker's performance is below:
 
 # Project Development Setup / Local Build Instructions
 
-The project is actively developed both on [Windows x64](#windows-x64) and
-[Linux x64](#linux-x64) development machines. Click on whichever you'd like to
-use.
+Build instructions are available for [macOS](#macos),
+[Windows x64](#windows-x64), and [Linux x64](#linux-x64).
+
+## macOS
+
+Use the Xcode command-line tools on macOS 14 or later. From the repository
+root, build and open a locally signed app for the current Mac.
+
+```sh
+bash build.sh meta bundle release
+open "build/RAD Debugger.app"
+```
+
+Add both architecture flags for a universal app.
+
+```sh
+bash build.sh meta bundle release arm64 x64
+```
+
+The bundle build uses an ad hoc signature by default. macOS may ask for
+permission when you start debugging a process. For source breakpoints,
+keep the matching `.dSYM` bundle next to the target executable.
 
 ## Windows x64
 

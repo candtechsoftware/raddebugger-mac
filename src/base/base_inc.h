@@ -38,7 +38,6 @@
 # include "posix/base/posix_base.h"
 # include "linux/base/linux_base.h"
 #elif OS_MAC
-# include "posix/base/posix_base.h"
 # include "mac/base/mac_base.h"
 #else
 # error Operating system backend not found for base layer.

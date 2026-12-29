@@ -128,7 +128,8 @@ dmn_event_deep_copy(Arena *arena, DMN_Event *dst, DMN_Event *src)
 {
   MemoryCopyStruct(dst, src);
   dst->string = str8_copy(arena, dst->string);
-  if(dst->module_info != 0)
+  // Preserve the sentinel so the controller can discover Mach-O metadata.
+  if(dst->module_info != 0 && dst->module_info != &dmn_module_info_nil)
   {
     dst->module_info = push_array(arena, DMN_ModuleInfo, 1);
     MemoryCopyStruct(dst->module_info, src->module_info);

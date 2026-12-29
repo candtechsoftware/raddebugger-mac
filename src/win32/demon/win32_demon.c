@@ -2492,7 +2492,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
               U64 user_trap_id = 0;
               if(is_trap)
               {
-                for(DMN_TrapChunkNode *n = ctrls->traps.first; n != 0; n = n->next)
+                for(DMN_TrapChunkNode *n = ctrls->traps.first; n != 0 && !hit_user_trap; n = n->next)
                 {
                   for(U64 idx = 0; idx < n->count; idx += 1)
                   {
@@ -3182,6 +3182,7 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
           DMN_Event *e = dmn_event_list_push(arena, &events);
           e->kind    = DMN_EventKind_ExitProcess;
           e->process = w32_dmn_handle_from_entity(process);
+          e->process_detached = 1;
         }
         
         // rjf: free process
@@ -3195,6 +3196,22 @@ dmn_ctrl_run(Arena *arena, DMN_CtrlCtx *ctx, DMN_RunCtrls *ctrls)
   }
   
   return events;
+}
+
+internal DMN_ThreadCallResult
+dmn_thread_call(Arena *arena, DMN_CtrlCtx *ctx, DMN_Handle thread, DMN_ThreadCallParams *params)
+{
+  DMN_ThreadCallResult result = {0};
+  result.error = str8_lit("target thread calls are unsupported by the Windows demon backend");
+  return result;
+}
+
+internal DMN_TLSAddressResult
+dmn_tls_vaddr_from_thread(Arena *arena, DMN_CtrlCtx *ctx, DMN_Handle thread, U64 platform_tls_vaddr)
+{
+  DMN_TLSAddressResult result = {0};
+  result.error = str8_lit("platform TLS address resolution is unsupported by the Windows demon backend");
+  return result;
 }
 
 ////////////////////////////////

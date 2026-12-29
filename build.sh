@@ -12,6 +12,10 @@ esac
 auto_compile_flags=""
 for arg in "$@"; do declare $arg='1'; done
 arch="$host_arch"
+if [[ "${bundle:-0}" == "1" ]]; then
+  if [[ "$platform" != "Darwin" ]]; then echo "bundle requires Darwin" >&2; exit 1; fi
+  raddbg=1
+fi
 if [[ "${x64:-0}" == "1" && "${arm64:-0}" == "1" ]]; then
   if [[ "$platform" != "Darwin" ]]; then
     echo "ERROR: x64 and arm64 cannot be combined on $platform" >&2
@@ -23,7 +27,7 @@ elif [[ "${arm64:-0}" == "1" ]]; then arch="arm64"
 fi
 echo "[$arch]"
 if [[ "$#" == "0" || ( "$#" == "1" && "${release:-0}" == "1" ) ]]; then
-  if [[ "$platform" == "Darwin" ]]; then radbin='1'; else raddbg='1'; fi
+  raddbg='1'
 fi
 if [[ "${asan:-0}" == "1" ]]; then
   echo "[asan enabled]"
@@ -48,7 +52,13 @@ cc_common="${auto_compile_flags} -I../src/ -I../local/ -g -Wall"
 cc_link="-lpthread -lm"
 
 if [[ "$platform" == "Darwin" ]]; then
-  cc_common="$cc_common -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+  objc_begin="-x objective-c"
+  objc_end="-x none"
+  cc_server="-framework Security"
+  cc_os_gfx="-framework Cocoa -framework Security"
+  cc_render="-framework Metal -framework QuartzCore"
+  cc_font_provider="-framework CoreText -framework CoreGraphics -framework CoreFoundation"
+  cc_common="$cc_common -Wno-unused-function -Wno-unused-variable -Wno-missing-braces -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-14.0}"
   if   [[ "$arch" == "universal" ]]; then cc_target_flags="-arch x86_64 -arch arm64"
   elif [[ "$arch" == "x64"       ]]; then cc_target_flags="-arch x86_64"
   else                                    cc_target_flags="-arch arm64"
@@ -217,12 +227,32 @@ if [[ "${radcobj:-0}" == "1" ]]; then
   $compile "${oodle_flags[@]+"${oodle_flags[@]}"}" -fPIC -c ../src/linker/radcobj_main.c -o radcobj.o
   archive libradcobj.a radcobj.o
 fi
-if [[ "${raddbg:-0}"               == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/raddbg/raddbg_main.c "$zstd_lib" $cc_icon $cc_link $cc_os_gfx $cc_render $cc_font_provider -o raddbg; fi
-if [[ "${raddbg_non_graphical:-0}" == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/raddbg/raddbg_main.c "$zstd_lib" -DWM_STUB=1 -DR_BACKEND=R_BACKEND_STUB $cc_link $cc_os_gfx $cc_render $cc_font_provider -o raddbg_non_graphical; fi
-if [[ "${raddbg_server:-0}"        == "1" ]]; then didbuild=1 && compile ../src/raddbg_server/raddbg_server_main.c $cc_link -o raddbg_server; fi
+sign_raddbg_debug()
+{
+  if [[ "$platform" == "Darwin" ]]; then
+    codesign_identity="${RADDBG_CODESIGN_IDENTITY:--}"
+    codesign_entitlements="${RADDBG_CODESIGN_ENTITLEMENTS:-../src/mac/raddbg_debug.entitlements}"
+    codesign --force --sign "$codesign_identity" --entitlements "$codesign_entitlements" "$1"
+  fi
+}
+if [[ "${raddbg:-0}" == "1" ]]; then
+  didbuild=1
+  compile -DRDI_USE_ZSTD=1 ${objc_begin:-} ../src/raddbg/raddbg_main.c ${objc_end:-} "$zstd_lib" $cc_icon $cc_link $cc_os_gfx $cc_render $cc_font_provider -o raddbg
+  sign_raddbg_debug raddbg
+  if [[ "${bundle:-0}" == "1" ]]; then
+    app="RAD Debugger.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp ../src/mac/raddbg_Info.plist "$app/Contents/Info.plist"
+    cp ../src/mac/raddbg.icns "$app/Contents/Resources/raddbg.icns"
+    cp raddbg "$app/Contents/MacOS/raddbg"
+    sign_raddbg_debug "$app"
+  fi
+fi
+if [[ "${raddbg_non_graphical:-0}" == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ${objc_begin:-} ../src/raddbg/raddbg_main.c ${objc_end:-} "$zstd_lib" -DWM_STUB=1 -DR_BACKEND=R_BACKEND_STUB $cc_link $cc_os_gfx $cc_render $cc_font_provider -o raddbg_non_graphical; fi
+if [[ "${raddbg_server:-0}"        == "1" ]]; then didbuild=1 && compile ../src/raddbg_server/raddbg_server_main.c $cc_link ${cc_server:-} -o raddbg_server; sign_raddbg_debug raddbg_server; fi
 if [[ "${radbin:-0}"               == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/radbin/radbin_main.c "$zstd_lib" $cc_link -o radbin; fi
 if [[ "${radlink:-0}"              == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/linker/lnk.c "$zstd_lib" $cc_link -o radlink; fi
-if [[ "${torture:-0}"              == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ../src/torture/torture_main.c "$zstd_lib" $cc_link $cc_os_gfx $cc_render $cc_font_provider -o torture; fi
+if [[ "${torture:-0}"              == "1" ]]; then didbuild=1 && compile -DRDI_USE_ZSTD=1 ${objc_begin:-} ../src/torture/torture_main.c ${objc_end:-} "$zstd_lib" $cc_link $cc_os_gfx $cc_render $cc_font_provider -o torture; fi
 if [[ "${ryan_scratch:-0}"         == "1" ]]; then didbuild=1 && compile ../src/scratch/ryan_scratch.c $cc_link $cc_os_gfx $cc_render $cc_font_provider -o ryan_scratch; fi
 cd ..
 

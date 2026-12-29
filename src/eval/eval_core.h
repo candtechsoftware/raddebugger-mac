@@ -780,6 +780,24 @@ typedef U64 E_SpaceGenFunction(E_Space space);
 typedef B32 E_SpaceReadFunction(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, Rng1U64 offset_range);
 typedef B32 E_SpaceWriteFunction(E_Space space, void *out, Rng1U64 offset_range);
 
+typedef enum E_TLSVAddrResolutionStatus
+{
+  E_TLSVAddrResolutionStatus_Unhandled,
+  E_TLSVAddrResolutionStatus_Pending,
+  E_TLSVAddrResolutionStatus_Resolved,
+  E_TLSVAddrResolutionStatus_Failed,
+}
+E_TLSVAddrResolutionStatus;
+
+typedef struct E_TLSVAddrResolution E_TLSVAddrResolution;
+struct E_TLSVAddrResolution
+{
+  E_TLSVAddrResolutionStatus status;
+  U64 vaddr;
+};
+
+typedef E_TLSVAddrResolution E_TLSVAddrFromPlatformVAddrFunction(E_Space space, U64 platform_tls_vaddr);
+
 //- rjf: base context
 
 typedef struct E_BaseCtx E_BaseCtx;
@@ -797,6 +815,9 @@ struct E_BaseCtx
   U64 dbg_infos_count;
   E_DbgInfo *primary_dbg_info;
   E_String2NumMap *dbg_info_from_name_map;
+  U64 debug_info_match_endt_us;
+  B32 *debug_info_match_stale_out; // ORs in staleness from every lookup used during evaluation.
+  DI_KeyArray *debug_info_match_scope; // Null searches all loaded debug info; an empty scope searches none.
   
   // rjf: modules
   E_Module *modules;
@@ -808,6 +829,7 @@ struct E_BaseCtx
   E_SpaceGenFunction *space_gen;
   E_SpaceReadFunction *space_read;
   E_SpaceWriteFunction *space_write;
+  E_TLSVAddrFromPlatformVAddrFunction *tls_vaddr_from_platform_vaddr;
 };
 
 //- rjf: ir generation context

@@ -13,6 +13,8 @@
 //- rjf: [h]
 #include "base/base_inc.h"
 #include "x64/x64_inc.h"
+#include "arm64/arm64.h"
+#include "macho/macho_runtime.h"
 #include "arch/arch_inc.h"
 #include "socket/socket_inc.h"
 #include "demon/demon_inc.h"
@@ -21,6 +23,8 @@
 //- rjf: [c]
 #include "base/base_inc.c"
 #include "x64/x64_inc.c"
+#include "arm64/arm64.c"
+#include "macho/macho_runtime.c"
 #include "arch/arch_inc.c"
 #include "socket/socket_inc.c"
 #include "demon/demon_inc.c"

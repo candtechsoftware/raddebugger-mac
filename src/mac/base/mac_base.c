@@ -2,77 +2,282 @@
 // Licensed under the MIT license (https://opensource.org/license/mit/)
 
 ////////////////////////////////
+//~ Helpers
+
+internal DateTime
+mac_date_time_from_tm(tm in, U32 msec)
+{
+  DateTime dt = {0};
+  dt.sec  = in.tm_sec;
+  dt.min  = in.tm_min;
+  dt.hour = in.tm_hour;
+  dt.day  = in.tm_mday-1;
+  dt.mon  = in.tm_mon;
+  dt.year = in.tm_year+1900;
+  dt.msec = msec;
+  return dt;
+}
+
+internal tm
+mac_tm_from_date_time(DateTime dt)
+{
+  tm result = {0};
+  result.tm_sec = dt.sec;
+  result.tm_min = dt.min;
+  result.tm_hour= dt.hour;
+  result.tm_mday= dt.day+1;
+  result.tm_mon = dt.mon;
+  result.tm_year= dt.year-1900;
+  return result;
+}
+
+internal timespec
+mac_timespec_from_date_time(DateTime dt)
+{
+  tm tm_val = mac_tm_from_date_time(dt);
+  time_t seconds = timegm(&tm_val);
+  timespec result = {0};
+  result.tv_sec = seconds;
+  return result;
+}
+
+internal DenseTime
+mac_dense_time_from_timespec(timespec in)
+{
+  DenseTime result = 0;
+  {
+    struct tm tm_time = {0};
+    gmtime_r(&in.tv_sec, &tm_time);
+    DateTime date_time = mac_date_time_from_tm(tm_time, in.tv_nsec/Million(1));
+    result = dense_time_from_date_time(date_time);
+  }
+  return result;
+}
+
+internal FileProperties
+mac_file_properties_from_stat(struct stat *s)
+{
+  FileProperties props = {0};
+  props.size     = s->st_size;
+  props.created  = mac_dense_time_from_timespec(s->st_ctimespec);
+  props.modified = mac_dense_time_from_timespec(s->st_mtimespec);
+  if(S_ISDIR(s->st_mode))
+  {
+    props.flags |= FilePropertyFlag_IsFolder;
+  }
+  return props;
+}
+
+internal String8
+mac_posix_ipc_name(Arena *arena, String8 name)
+{
+  U64 hash = u64_hash_from_str8(name);
+  String8 result = str8f(arena, "/raddbg_%llx", hash);
+  return result;
+}
+
+internal MAC_IPCNameNode *
+mac_ipc_name_node_alloc(String8 name, MAC_IPCNameKind kind)
+{
+  MAC_IPCNameNode *node = 0;
+  DeferLoop(pthread_mutex_lock(&mac_state.entity_mutex),
+            pthread_mutex_unlock(&mac_state.entity_mutex))
+  {
+    node = push_array(mac_state.arena, MAC_IPCNameNode, 1);
+    node->name = push_str8_copy(mac_state.arena, name);
+    node->kind = kind;
+    node->active = 1;
+    SLLQueuePush(mac_state.first_owned_ipc_name, mac_state.last_owned_ipc_name, node);
+  }
+  return node;
+}
+
+internal void
+mac_ipc_name_node_unlink(MAC_IPCNameNode *node)
+{
+  DeferLoop(pthread_mutex_lock(&mac_state.entity_mutex),
+            pthread_mutex_unlock(&mac_state.entity_mutex))
+  {
+    if(node != 0 && node->active)
+    {
+      char *name = (char *)node->name.str;
+      switch(node->kind)
+      {
+        case MAC_IPCNameKind_SharedMemory: { shm_unlink(name); }break;
+        case MAC_IPCNameKind_Semaphore:    { sem_unlink(name); }break;
+      }
+      node->active = 0;
+    }
+  }
+}
+
+internal void
+mac_ipc_name_node_cleanup(void)
+{
+  for(MAC_IPCNameNode *node = mac_state.first_owned_ipc_name; node != 0; node = node->next)
+  {
+    mac_ipc_name_node_unlink(node);
+  }
+}
+
+internal void
+mac_safe_call_sig_handler(int x)
+{
+  MAC_SafeCallChain *chain = mac_safe_call_chain;
+  if(chain != 0 && chain->fail_handler != 0)
+  {
+    chain->fail_handler(chain->ptr);
+  }
+  abort();
+}
+
+////////////////////////////////
 //~ Entities
 
 internal MAC_Entity *
 mac_entity_alloc(MAC_EntityKind kind)
 {
   MAC_Entity *entity = 0;
-  pthread_mutex_lock(&mac_state.entity_mutex);
-  if (mac_state.entity_arena == 0) {
-    mac_state.entity_arena = arena_alloc();
-  }
-  entity = mac_state.entity_free;
-  if (entity) {
-    SLLStackPop(mac_state.entity_free);
-  } else {
-    entity = push_array_no_zero(mac_state.entity_arena, MAC_Entity, 1);
+  DeferLoop(pthread_mutex_lock(&mac_state.entity_mutex),
+            pthread_mutex_unlock(&mac_state.entity_mutex))
+  {
+    entity = mac_state.entity_free;
+    if(entity)
+    {
+      SLLStackPop(mac_state.entity_free);
+    }
+    else
+    {
+      entity = push_array_no_zero(mac_state.entity_arena, MAC_Entity, 1);
+    }
   }
   MemoryZeroStruct(entity);
   entity->kind = kind;
-  pthread_mutex_unlock(&mac_state.entity_mutex);
   return entity;
 }
 
 internal void
 mac_entity_release(MAC_Entity *entity)
 {
-  if (entity) {
-    pthread_mutex_lock(&mac_state.entity_mutex);
-    entity->kind = MAC_EntityKind_Null;
+  DeferLoop(pthread_mutex_lock(&mac_state.entity_mutex),
+            pthread_mutex_unlock(&mac_state.entity_mutex))
+  {
     SLLStackPush(mac_state.entity_free, entity);
-    pthread_mutex_unlock(&mac_state.entity_mutex);
   }
 }
 
 ////////////////////////////////
-//~ Helpers
+//~ Thread Entry Point
 
-internal void
-mac_ipc_name(char out[32], char kind, String8 name)
+internal void *
+mac_thread_entry_point(void *ptr)
 {
-  U64 hash = u64_hash_from_str8(name);
-  raddbg_snprintf(out, 32, "/rad%c_%016llx", kind, hash);
+  MAC_Entity *entity = (MAC_Entity *)ptr;
+  ThreadEntryPointFunctionType *func = entity->thread.func;
+  void *thread_ptr = entity->thread.ptr;
+  supplement_thread_base_entry_point(func, thread_ptr);
+  return 0;
 }
 
 ////////////////////////////////
-//~ Debugger, Identifiers, and Memory
+//~ rjf: @per_os_impl Debugger Attachment Checking
 
 internal B32
 debugger_is_attached(void)
 {
-  struct kinfo_proc info   = {0};
-  size_t            size   = sizeof(info);
-  int               mib[]  = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
-  B32               result = sysctl(mib, 4, &info, &size, 0, 0) == 0 && (info.kp_proc.p_flag & P_TRACED) != 0;
+  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+  struct kinfo_proc info = {0};
+  size_t info_size = sizeof(info);
+  B32 result = (sysctl(mib, ArrayCount(mib), &info, &info_size, 0, 0) == 0 &&
+                (info.kp_proc.p_flag & P_TRACED) != 0);
   return result;
 }
 
-internal Guid
-make_guid(void)
+////////////////////////////////
+//~ @per_os_impl Platform Time Functions
+
+internal U64
+now_time_us(void)
 {
-  Guid result;
-  arc4random_buf(&result, sizeof(result));
-  result.data3    = (result.data3 & 0x0fff) | 0x4000;
-  result.data4[0] = (result.data4[0] & 0x3f) | 0x80;
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  U64 result = t.tv_sec*Million(1) + (t.tv_nsec/Thousand(1));
+  return result;
+}
+
+internal U32
+now_time_unix(void)
+{
+  time_t t = time(0);
+  return (U32)t;
+}
+
+internal DateTime
+now_time_universal(void)
+{
+  time_t t = 0;
+  time(&t);
+  struct tm universal_tm = {0};
+  gmtime_r(&t, &universal_tm);
+  DateTime result = mac_date_time_from_tm(universal_tm, 0);
+  return result;
+}
+
+internal DateTime
+universal_from_local_time(DateTime *dt)
+{
+  // local DateTime -> universal time_t
+  tm local_tm = mac_tm_from_date_time(*dt);
+  local_tm.tm_isdst = -1;
+  time_t universal_t = mktime(&local_tm);
+
+  // universal time_t -> DateTime
+  tm universal_tm = {0};
+  gmtime_r(&universal_t, &universal_tm);
+  DateTime result = mac_date_time_from_tm(universal_tm, 0);
+  return result;
+}
+
+internal DateTime
+local_from_universal_time(DateTime *dt)
+{
+  // universal DateTime -> local time_t
+  tm universal_tm = mac_tm_from_date_time(*dt);
+  universal_tm.tm_isdst = -1;
+  time_t universal_t = timegm(&universal_tm);
+  tm local_tm = {0};
+  localtime_r(&universal_t, &local_tm);
+
+  // local tm -> DateTime
+  DateTime result = mac_date_time_from_tm(local_tm, 0);
   return result;
 }
 
 internal void
-decommit_memory(void *ptr, U64 size)
+sleep_ms(U32 ms)
 {
-  mmap(ptr, size, PROT_NONE, MAP_FIXED|MAP_PRIVATE|MAP_ANON, -1, 0);
+  usleep(ms*Thousand(1));
 }
+
+////////////////////////////////
+//~ @per_os_impl Platform GUID Functions
+
+internal Guid
+make_guid(void)
+{
+  Guid guid = {0};
+  arc4random_buf(guid.v, sizeof(guid.v));
+  guid.data3 &= 0x0fff;
+  guid.data3 |= (4 << 12);
+  guid.data4[0] &= 0x3f;
+  guid.data4[0] |= 0x80;
+  return guid;
+}
+
+////////////////////////////////
+//~ @per_os_impl Platform Memory Allocation
+
+//- basic
 
 internal B32   memory_placeholders_supported(void)                                           { return 0; }
 internal void *reserve_memory_placeholders(U64 size, U64 block_size)                         { InvalidPath; return 0; }
@@ -82,207 +287,789 @@ internal B32   split_memory_placeholder(void *ptr, U64 size, U64 first_size)    
 internal B32   carve_memory_placeholder(void *ptr, U64 size)                                 { InvalidPath; return 0; }
 internal B32   coalesce_memory_placeholders(void *ptr, U64 size)                             { InvalidPath; return 0; }
 internal B32   memory_read_fault_handler_set(MemoryReadFaultFunction *func, void *user_data) { InvalidPath; return 0; }
-internal void *reserve_memory_large(U64 size)                                                { InvalidPath; return 0; }
-internal B32   commit_memory_large(void *ptr, U64 size)                                      { InvalidPath; return 0; }
 internal void *file_map_view_replace_placeholder(FileMap map, void *ptr, Rng1U64 range)      { InvalidPath; return 0; }
 internal void *shared_memory_view_replace_placeholder(SharedMemory handle, void *ptr, Rng1U64 range, AccessFlags flags) { InvalidPath; return 0; }
 
-internal void
-safe_call(ThreadEntryPointFunctionType *func, ThreadEntryPointFunctionType *fail_handler, void *ptr)
+internal void *
+reserve_memory(U64 size)
 {
-  // deliberately no exception catching: this is not debugger-grade recovery;
-  // in particular, no async-unsafe callbacks are installed as signal handlers
-  func(ptr);
+  void *result = mmap(0, size, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  if(result == MAP_FAILED)
+  {
+    result = 0;
+  }
+  return result;
+}
+
+internal B32
+commit_memory(void *ptr, U64 size)
+{
+  mprotect(ptr, size, PROT_READ|PROT_WRITE);
+  return 1;
+}
+
+internal void
+decommit_memory(void *ptr, U64 size)
+{
+  madvise(ptr, size, MADV_DONTNEED);
+  mprotect(ptr, size, PROT_NONE);
+}
+
+internal void
+release_memory(void *ptr, U64 size)
+{
+  munmap(ptr, size);
+}
+
+//- large pages
+
+internal void *
+reserve_memory_large(U64 size)
+{
+  void *result = mmap(0, size, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  if(result == MAP_FAILED)
+  {
+    result = 0;
+  }
+  return result;
+}
+
+internal B32
+commit_memory_large(void *ptr, U64 size)
+{
+  mprotect(ptr, size, PROT_READ|PROT_WRITE);
+  return 1;
 }
 
 ////////////////////////////////
-//~ Thread Info & Semaphores
+//~ @os_hooks Shared Memory
+
+internal SharedMemory
+shared_memory_alloc(U64 size, String8 name)
+{
+  Temp scratch = scratch_begin(0, 0);
+  String8 name_copy = mac_posix_ipc_name(scratch.arena, name);
+  B32 owns_name = 0;
+  int id = shm_open((char *)name_copy.str, O_RDWR|O_CREAT|O_EXCL, 0666);
+  if(id != -1)
+  {
+    owns_name = 1;
+  }
+  else if(errno == EEXIST)
+  {
+    id = shm_open((char *)name_copy.str, O_RDWR, 0);
+  }
+  SharedMemory result = {0};
+  if(id != -1 && ftruncate(id, size) != -1)
+  {
+    MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_SharedMemory);
+    entity->shared_memory.id = id;
+    if(owns_name)
+    {
+      entity->shared_memory.name_node = mac_ipc_name_node_alloc(name_copy, MAC_IPCNameKind_SharedMemory);
+    }
+    result.u64[0] = (U64)entity;
+  }
+  else if(id != -1)
+  {
+    if(owns_name)
+    {
+      shm_unlink((char *)name_copy.str);
+    }
+    close(id);
+  }
+  scratch_end(scratch);
+  return result;
+}
+
+internal SharedMemory
+shared_memory_open(String8 name)
+{
+  Temp scratch = scratch_begin(0, 0);
+  String8 name_copy = mac_posix_ipc_name(scratch.arena, name);
+  int id = shm_open((char *)name_copy.str, O_RDWR, 0);
+  SharedMemory result = {0};
+  if(id != -1)
+  {
+    MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_SharedMemory);
+    entity->shared_memory.id = id;
+    result.u64[0] = (U64)entity;
+  }
+  scratch_end(scratch);
+  return result;
+}
+
+internal void
+shared_memory_close(SharedMemory handle)
+{
+  if(MemoryIsZeroStruct(&handle)){return;}
+  MAC_Entity *entity = (MAC_Entity *)handle.u64[0];
+  mac_ipc_name_node_unlink(entity->shared_memory.name_node);
+  close(entity->shared_memory.id);
+  mac_entity_release(entity);
+}
+
+internal void *
+shared_memory_view_open(SharedMemory handle, Rng1U64 range)
+{
+  if(MemoryIsZeroStruct(&handle)){return 0;}
+  MAC_Entity *entity = (MAC_Entity *)handle.u64[0];
+  int id = entity->shared_memory.id;
+  void *base = mmap(0, dim_1u64(range), PROT_READ|PROT_WRITE, MAP_SHARED, id, range.min);
+  if(base == MAP_FAILED)
+  {
+    base = 0;
+  }
+  return base;
+}
+
+internal void
+shared_memory_view_close(SharedMemory handle, void *ptr, Rng1U64 range)
+{
+  if(MemoryIsZeroStruct(&handle)){return;}
+  munmap(ptr, dim_1u64(range));
+}
+
+////////////////////////////////
+//~ @per_os_impl System Info
+
+internal SystemInfo *
+get_system_info(void)
+{
+  return &mac_state.system_info;
+}
+
+////////////////////////////////
+//~ @per_os_impl Current Thread Info
 
 internal U32
 tid(void)
 {
-  uint64_t value = 0;
-  pthread_threadid_np(0, &value);
-  return (U32)value;
+  U64 tid64 = 0;
+  pthread_threadid_np(0, &tid64);
+  U32 result = (U32)tid64;
+  return result;
 }
 
 internal void
 set_platform_thread_name(String8 name)
 {
-  char buffer[64];
-  U64  size = Min(name.size, sizeof(buffer) - 1);
-  memcpy(buffer, name.str, size);
-  buffer[size] = 0;
-  pthread_setname_np(buffer);
+  Temp scratch = scratch_begin(0, 0);
+  String8 name_copy = str8_copy(scratch.arena, name);
+  pthread_setname_np((char *)name_copy.str);
+  scratch_end(scratch);
 }
+
+////////////////////////////////
+//~ @per_os_impl Thread Functions
+
+internal Thread
+thread_launch(ThreadEntryPointFunctionType *f, void *p)
+{
+  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_Thread);
+  entity->thread.func = f;
+  entity->thread.ptr = p;
+  {
+    int pthread_result = pthread_create(&entity->thread.handle, 0, mac_thread_entry_point, entity);
+    if(pthread_result != 0)
+    {
+      mac_entity_release(entity);
+      entity = 0;
+    }
+  }
+  Thread handle = {(U64)entity};
+  return handle;
+}
+
+internal B32
+thread_join(Thread thread, U64 endt_us)
+{
+  if(MemoryIsZeroStruct(&thread)) { return 0; }
+  MAC_Entity *entity = (MAC_Entity *)thread.u64[0];
+  int join_result = pthread_join(entity->thread.handle, 0);
+  B32 result = (join_result == 0);
+  mac_entity_release(entity);
+  return result;
+}
+
+internal void
+thread_detach(Thread thread)
+{
+  if(MemoryIsZeroStruct(&thread)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)thread.u64[0];
+  mac_entity_release(entity);
+}
+
+////////////////////////////////
+//~ @per_os_impl Synchronization Primitive Functions
+
+//- recursive mutexes
+
+internal Mutex
+mutex_alloc(void)
+{
+  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_Mutex);
+  int init_result = pthread_mutex_init(&entity->mutex_handle, 0);
+  if(init_result == -1)
+  {
+    mac_entity_release(entity);
+    entity = 0;
+  }
+  Mutex handle = {(U64)entity};
+  return handle;
+}
+
+internal void
+mutex_release(Mutex mutex)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  pthread_mutex_destroy(&entity->mutex_handle);
+  mac_entity_release(entity);
+}
+
+internal void
+mutex_take(Mutex mutex)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  pthread_mutex_lock(&entity->mutex_handle);
+}
+
+internal void
+mutex_drop(Mutex mutex)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  pthread_mutex_unlock(&entity->mutex_handle);
+}
+
+//- reader/writer mutexes
+
+internal RWMutex
+rw_mutex_alloc(void)
+{
+  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_RWMutex);
+  int init_result = pthread_rwlock_init(&entity->rwmutex_handle, 0);
+  if(init_result == -1)
+  {
+    mac_entity_release(entity);
+    entity = 0;
+  }
+  RWMutex handle = {(U64)entity};
+  return handle;
+}
+
+internal void
+rw_mutex_release(RWMutex mutex)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  pthread_rwlock_destroy(&entity->rwmutex_handle);
+  mac_entity_release(entity);
+}
+
+internal void
+rw_mutex_take(RWMutex mutex, B32 write_mode)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  if(write_mode)
+  {
+    pthread_rwlock_wrlock(&entity->rwmutex_handle);
+  }
+  else
+  {
+    pthread_rwlock_rdlock(&entity->rwmutex_handle);
+  }
+}
+
+internal void
+rw_mutex_drop(RWMutex mutex, B32 write_mode)
+{
+  if(MemoryIsZeroStruct(&mutex)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)mutex.u64[0];
+  pthread_rwlock_unlock(&entity->rwmutex_handle);
+}
+
+//- condition variables
+
+internal CondVar
+cond_var_alloc(void)
+{
+  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_ConditionVariable);
+  int init_result = pthread_cond_init(&entity->cv.cond_handle, 0);
+  if(init_result == -1)
+  {
+    mac_entity_release(entity);
+    entity = 0;
+  }
+  int init2_result = 0;
+  if(entity)
+  {
+    init2_result = pthread_mutex_init(&entity->cv.rwlock_mutex_handle, 0);
+  }
+  if(init2_result == -1)
+  {
+    pthread_cond_destroy(&entity->cv.cond_handle);
+    mac_entity_release(entity);
+    entity = 0;
+  }
+  CondVar handle = {(U64)entity};
+  return handle;
+}
+
+internal void
+cond_var_release(CondVar cv)
+{
+  if(MemoryIsZeroStruct(&cv)) { return; }
+  MAC_Entity *entity = (MAC_Entity *)cv.u64[0];
+  pthread_cond_destroy(&entity->cv.cond_handle);
+  pthread_mutex_destroy(&entity->cv.rwlock_mutex_handle);
+  mac_entity_release(entity);
+}
+
+internal B32
+cond_var_wait(CondVar cv, Mutex mutex, U64 endt_us)
+{
+  if(MemoryIsZeroStruct(&cv)) { return 0; }
+  if(MemoryIsZeroStruct(&mutex)) { return 0; }
+  U64 now_us = now_time_us();
+  if(endt_us <= now_us) { return 0; }
+  MAC_Entity *cv_entity = (MAC_Entity *)cv.u64[0];
+  MAC_Entity *mutex_entity = (MAC_Entity *)mutex.u64[0];
+  U64 wait_us = endt_us - now_us;
+  struct timespec wait_timespec;
+  wait_timespec.tv_sec = wait_us/Million(1);
+  wait_timespec.tv_nsec = Thousand(1) * (wait_us - (wait_us/Million(1))*Million(1));
+  int wait_result = pthread_cond_timedwait_relative_np(&cv_entity->cv.cond_handle, &mutex_entity->mutex_handle, &wait_timespec);
+  B32 result = (wait_result != ETIMEDOUT);
+  return result;
+}
+
+internal B32
+cond_var_wait_rw(CondVar cv, RWMutex mutex_rw, B32 write_mode, U64 endt_us)
+{
+  // pthread condition variables cannot wait directly on pthread rwlocks, so this
+  // path uses a private mutex while temporarily releasing the rwlock.
+  if(MemoryIsZeroStruct(&cv)) { return 0; }
+  if(MemoryIsZeroStruct(&mutex_rw)) { return 0; }
+  MAC_Entity *cv_entity = (MAC_Entity *)cv.u64[0];
+  MAC_Entity *rw_mutex_entity = (MAC_Entity *)mutex_rw.u64[0];
+  B32 result = 0;
+  pthread_mutex_lock(&cv_entity->cv.rwlock_mutex_handle);
+  pthread_rwlock_unlock(&rw_mutex_entity->rwmutex_handle);
+  for(;;)
+  {
+    U64 now_us = now_time_us();
+    U64 wait_us = endt_us > now_us ? endt_us - now_us : 0;
+    struct timespec wait_timespec;
+    wait_timespec.tv_sec = wait_us/Million(1);
+    wait_timespec.tv_nsec = Thousand(1) * (wait_us - (wait_us/Million(1))*Million(1));
+    int wait_result = pthread_cond_timedwait_relative_np(&cv_entity->cv.cond_handle, &cv_entity->cv.rwlock_mutex_handle, &wait_timespec);
+    if(wait_result != ETIMEDOUT)
+    {
+      if(write_mode)
+      {
+        pthread_rwlock_wrlock(&rw_mutex_entity->rwmutex_handle);
+      }
+      else
+      {
+        pthread_rwlock_rdlock(&rw_mutex_entity->rwmutex_handle);
+      }
+      result = 1;
+      break;
+    }
+    if(wait_result == ETIMEDOUT)
+    {
+      if(write_mode)
+      {
+        pthread_rwlock_wrlock(&rw_mutex_entity->rwmutex_handle);
+      }
+      else
+      {
+        pthread_rwlock_rdlock(&rw_mutex_entity->rwmutex_handle);
+      }
+      break;
+    }
+  }
+  pthread_mutex_unlock(&cv_entity->cv.rwlock_mutex_handle);
+  return result;
+}
+
+internal void
+cond_var_signal(CondVar cv)
+{
+  if(MemoryIsZeroStruct(&cv)) { return; }
+  MAC_Entity *cv_entity = (MAC_Entity *)cv.u64[0];
+  pthread_cond_signal(&cv_entity->cv.cond_handle);
+}
+
+internal void
+cond_var_broadcast(CondVar cv)
+{
+  if(MemoryIsZeroStruct(&cv)) { return; }
+  MAC_Entity *cv_entity = (MAC_Entity *)cv.u64[0];
+  pthread_cond_broadcast(&cv_entity->cv.cond_handle);
+}
+
+//- cross-process semaphores
 
 internal Semaphore
 semaphore_alloc(U32 initial_count, U32 max_count, String8 name)
 {
-  MAC_Entity *entity = 0;
-  if (initial_count <= max_count && max_count != 0) {
-    entity = mac_entity_alloc(MAC_EntityKind_Semaphore);
+  Temp scratch = scratch_begin(0, 0);
+  Semaphore result = {0};
+  B32 generated_name = 0;
+  String8 name_to_open = name;
+  if(name_to_open.size == 0)
+  {
+    name_to_open = str8f(scratch.arena, "/raddbg-%u-%llu", getpid(), ins_atomic_u64_inc_eval(&mac_state.default_env_count));
+    generated_name = 1;
   }
-
-  if (entity) {
-    if (name.size) {
-      mac_ipc_name(entity->semaphore.name, 's', name);
-      entity->semaphore.named = sem_open(entity->semaphore.name, O_CREAT|O_EXCL, 0600, initial_count);
-      entity->semaphore.owner = entity->semaphore.named != SEM_FAILED;
-      if (entity->semaphore.named == SEM_FAILED && errno == EEXIST) {
-        entity->semaphore.named = sem_open(entity->semaphore.name, 0);
+  name_to_open = mac_posix_ipc_name(scratch.arena, name_to_open);
+  if(name_to_open.size > 0)
+  {
+    for EachIndex(attempt_idx, 64)
+    {
+      String8 name_copy = str8_copy(scratch.arena, name_to_open);
+      B32 owns_name = 0;
+      sem_t *s = sem_open((char *)name_copy.str, O_CREAT | O_EXCL, 0666, initial_count);
+      if(s != SEM_FAILED)
+      {
+        owns_name = 1;
       }
-      if (entity->semaphore.named == SEM_FAILED) {
-        mac_entity_release(entity);
-        entity = 0;
+      if(s == SEM_FAILED)
+      {
+        s = sem_open((char *)name_copy.str, 0);
       }
-    } else {
-      if (posix_mutex_cond_init(&entity->semaphore.mutex, &entity->semaphore.cv)) {
-        entity->semaphore.count     = initial_count;
-        entity->semaphore.max_count = max_count;
-      } else {
-        mac_entity_release(entity);
-        entity = 0;
+      if(s != SEM_FAILED)
+      {
+        MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_Semaphore);
+        entity->semaphore.handle = s;
+        if(owns_name && !generated_name)
+        {
+          entity->semaphore.name_node = mac_ipc_name_node_alloc(name_copy, MAC_IPCNameKind_Semaphore);
+        }
+        result.u64[0] = (U64)entity;
+        if(generated_name && owns_name)
+        {
+          sem_unlink((char *)name_copy.str);
+        }
+        break;
       }
     }
   }
-
-  Semaphore result = {(U64)entity};
+  scratch_end(scratch);
   return result;
+}
+
+internal void
+semaphore_release(Semaphore semaphore)
+{
+  if(MemoryIsZeroStruct(&semaphore)){return;}
+  MAC_Entity *entity = (MAC_Entity *)semaphore.u64[0];
+  mac_ipc_name_node_unlink(entity->semaphore.name_node);
+  sem_close(entity->semaphore.handle);
+  mac_entity_release(entity);
 }
 
 internal Semaphore
 semaphore_open(String8 name)
 {
-  MAC_Entity *entity = 0;
-  if (name.size) {
-    entity = mac_entity_alloc(MAC_EntityKind_Semaphore);
-  }
-  if (entity) {
-    mac_ipc_name(entity->semaphore.name, 's', name);
-    entity->semaphore.named = sem_open(entity->semaphore.name, 0);
-    if (entity->semaphore.named == SEM_FAILED) {
-      mac_entity_release(entity);
-      entity = 0;
+  Semaphore result = {0};
+  {
+    Temp scratch = scratch_begin(0, 0);
+    String8 name_copy = mac_posix_ipc_name(scratch.arena, name);
+    sem_t *s = sem_open((char *)name_copy.str, 0);
+    if(s != SEM_FAILED)
+    {
+      MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_Semaphore);
+      entity->semaphore.handle = s;
+      result.u64[0] = (U64)entity;
     }
+    scratch_end(scratch);
   }
-
-  Semaphore result = {(U64)entity};
   return result;
 }
 
 internal void
 semaphore_close(Semaphore semaphore)
 {
+  if(MemoryIsZeroStruct(&semaphore)){return;}
   MAC_Entity *entity = (MAC_Entity *)semaphore.u64[0];
-  if (entity) {
-    if (entity->semaphore.named) {
-      sem_close(entity->semaphore.named);
-    } else {
-      pthread_cond_destroy(&entity->semaphore.cv);
-      pthread_mutex_destroy(&entity->semaphore.mutex);
-    }
-    mac_entity_release(entity);
-  }
-}
-
-internal void
-semaphore_release(Semaphore semaphore)
-{
-  MAC_Entity *entity = (MAC_Entity *)semaphore.u64[0];
-  if (entity && entity->semaphore.owner) {
-    sem_unlink(entity->semaphore.name);
-  }
-  semaphore_close(semaphore);
+  sem_close(entity->semaphore.handle);
+  mac_entity_release(entity);
 }
 
 internal B32
 semaphore_take(Semaphore semaphore, U64 endt_us)
 {
+  B32 result = 0;
   MAC_Entity *entity = (MAC_Entity *)semaphore.u64[0];
-  B32         result = 0;
-  if (entity && entity->semaphore.named) {
-    for (;;) {
-      int code = endt_us == max_U64 ? sem_wait(entity->semaphore.named) : sem_trywait(entity->semaphore.named);
-      if (code == 0) {
+  sem_t *s = entity->semaphore.handle;
+  if(endt_us == max_U64)
+  {
+    for(;;)
+    {
+      int err = sem_wait(s);
+      if(err == 0)
+      {
         result = 1;
         break;
       }
-      if (errno == EINTR && endt_us == max_U64) {
+      else if(errno == EINTR || errno == EAGAIN)
+      {
         continue;
       }
-      if (errno != EAGAIN && errno != EINTR) {
+      break;
+    }
+  }
+  else
+  {
+    for(;;)
+    {
+      int err = sem_trywait(s);
+      if(err == 0)
+      {
+        result = 1;
         break;
       }
-
-      U64 now = now_time_us();
-      if (now >= endt_us) {
+      if(errno != EAGAIN && errno != EINTR)
+      {
         break;
       }
-
-      U64      left  = Min(endt_us - now, 1000);
-      timespec delay = {0, (long)left * 1000};
-      nanosleep(&delay, 0);
-    }
-  } else if (entity) {
-    pthread_mutex_lock(&entity->semaphore.mutex);
-    while (entity->semaphore.count == 0) {
-      if (posix_cond_wait(&entity->semaphore.cv, &entity->semaphore.mutex, endt_us) != 0) {
+      if(now_time_us() >= endt_us)
+      {
         break;
       }
+      usleep(1000);
     }
-    if (entity->semaphore.count) {
-      entity->semaphore.count -= 1;
-      result = 1;
-    }
-    pthread_mutex_unlock(&entity->semaphore.mutex);
   }
   return result;
 }
 
 internal void
-semaphore_drop_count(Semaphore semaphore, U64 drop_count)
+semaphore_drop_count(Semaphore semaphore, U64 count)
 {
   MAC_Entity *entity = (MAC_Entity *)semaphore.u64[0];
-  if (entity && entity->semaphore.named) {
-    for EachIndex(i, drop_count) {
-      if (sem_post(entity->semaphore.named) != 0) {
+  sem_t *s = entity->semaphore.handle;
+  for(U64 idx = 0; idx < count; idx += 1)
+  {
+    for(;;)
+    {
+      int err = sem_post(s);
+      if(err == 0)
+      {
         break;
       }
+      else
+      {
+        if(errno == EAGAIN)
+        {
+          continue;
+        }
+      }
+      break;
     }
-  } else if (entity) {
-    pthread_mutex_lock(&entity->semaphore.mutex);
-    entity->semaphore.count += Min(drop_count, entity->semaphore.max_count - entity->semaphore.count);
-    if (drop_count) {
-      pthread_cond_broadcast(&entity->semaphore.cv);
+  }
+}
+
+//- barriers
+
+internal Barrier
+barrier_alloc(U64 count)
+{
+  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_Barrier);
+  if(entity != 0)
+  {
+    pthread_mutex_init(&entity->barrier.mutex, 0);
+    pthread_cond_init(&entity->barrier.cond, 0);
+    entity->barrier.count = count;
+  }
+  Barrier result = {IntFromPtr(entity)};
+  return result;
+}
+
+internal void
+barrier_release(Barrier barrier)
+{
+  MAC_Entity *entity = (MAC_Entity*)PtrFromInt(barrier.u64[0]);
+  if(entity != 0)
+  {
+    pthread_cond_destroy(&entity->barrier.cond);
+    pthread_mutex_destroy(&entity->barrier.mutex);
+    mac_entity_release(entity);
+  }
+}
+
+internal void
+barrier_wait(Barrier barrier)
+{
+  MAC_Entity *entity = (MAC_Entity*)PtrFromInt(barrier.u64[0]);
+  if(entity != 0)
+  {
+    pthread_mutex_lock(&entity->barrier.mutex);
+    U64 generation = entity->barrier.generation;
+    entity->barrier.crossing_count += 1;
+    if(entity->barrier.crossing_count >= entity->barrier.count)
+    {
+      entity->barrier.crossing_count = 0;
+      entity->barrier.generation += 1;
+      pthread_cond_broadcast(&entity->barrier.cond);
     }
-    pthread_mutex_unlock(&entity->semaphore.mutex);
+    else
+    {
+      while(generation == entity->barrier.generation)
+      {
+        pthread_cond_wait(&entity->barrier.cond, &entity->barrier.mutex);
+      }
+    }
+    pthread_mutex_unlock(&entity->barrier.mutex);
   }
 }
 
 ////////////////////////////////
-//~ Files, Mappings, and Shared Memory
+//~ @per_os_impl Safe Calls
 
-internal FilePair
-file_pipe_make(B32 read_inherited, B32 write_inherited)
+internal void
+safe_call(ThreadEntryPointFunctionType *func, ThreadEntryPointFunctionType *fail_handler, void *ptr)
 {
-  FilePair result = {0};
-  int      fds[2];
-  pthread_rwlock_wrlock(&mac_fd_spawn_lock);
-  if (pipe(fds) == 0) {
-    B32 ok = (read_inherited || fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0);
-    ok = ok && (write_inherited || fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0);
-    ok = ok && fcntl(fds[1], F_SETNOSIGPIPE, 1) == 0;
-    if (ok) {
-      result.read  = posix_file_from_fd(fds[0]);
-      result.write = posix_file_from_fd(fds[1]);
-    } else {
-      close(fds[0]);
-      close(fds[1]);
+  // push handler to chain
+  MAC_SafeCallChain chain = {0};
+  SLLStackPush(mac_safe_call_chain, &chain);
+  chain.fail_handler = fail_handler;
+  chain.ptr = ptr;
+
+  // set up sig handler info
+  struct sigaction new_act = {0};
+  new_act.sa_handler = mac_safe_call_sig_handler;
+  int signals_to_handle[] =
+  {
+    SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGTRAP,
+  };
+  struct sigaction og_act[ArrayCount(signals_to_handle)] = {0};
+
+  // attach handler info for all signals
+  for(U32 i = 0; i < ArrayCount(signals_to_handle); i += 1)
+  {
+    sigaction(signals_to_handle[i], &new_act, &og_act[i]);
+  }
+
+  // call function
+  func(ptr);
+
+  // reset handler info for all signals
+  for(U32 i = 0; i < ArrayCount(signals_to_handle); i += 1)
+  {
+    sigaction(signals_to_handle[i], &og_act[i], 0);
+  }
+}
+
+////////////////////////////////
+//~ @per_os_impl File System (Implemented Per-OS)
+
+//- files
+
+internal File
+file_open(AccessFlags flags, String8 path)
+{
+  Temp scratch = scratch_begin(0, 0);
+  String8 path_copy = push_str8_copy(scratch.arena, path);
+  int mac_flags = 0;
+  if(flags & AccessFlag_Read && flags & AccessFlag_Write)
+  {
+    mac_flags = O_RDWR;
+  }
+  else if(flags & AccessFlag_Write)
+  {
+    mac_flags = O_WRONLY;
+  }
+  else if(flags & AccessFlag_Read)
+  {
+    mac_flags = O_RDONLY;
+  }
+  if(flags & AccessFlag_Append)
+  {
+    mac_flags |= O_APPEND;
+  }
+  else if(flags & AccessFlag_Write)
+  {
+    mac_flags |= O_TRUNC;
+  }
+  if(flags & (AccessFlag_Write|AccessFlag_Append))
+  {
+    mac_flags |= O_CREAT;
+  }
+  mac_flags |= O_CLOEXEC;
+  int fd = open((char *)path_copy.str, mac_flags, 0755);
+  File handle = {0};
+  if(fd != -1)
+  {
+    handle.u64[0] = fd;
+  }
+  scratch_end(scratch);
+  return handle;
+}
+
+internal void
+file_close(File file)
+{
+  if(file_match(file, file_zero())) { return; }
+  int fd = (int)file.u64[0];
+  close(fd);
+}
+
+internal U64
+file_read(File file, Rng1U64 rng, void *out_data)
+{
+  if(file_match(file, file_zero())) { return 0; }
+  int fd = (int)file.u64[0];
+  U64 total_num_bytes_to_read = dim_1u64(rng);
+  U64 total_num_bytes_read = 0;
+  U64 total_num_bytes_left_to_read = total_num_bytes_to_read;
+  for(;total_num_bytes_left_to_read > 0;)
+  {
+    int read_result = pread(fd, (U8 *)out_data + total_num_bytes_read, total_num_bytes_left_to_read, rng.min + total_num_bytes_read);
+    if(read_result > 0)
+    {
+      total_num_bytes_read += read_result;
+      total_num_bytes_left_to_read -= read_result;
+    }
+    else if(read_result == 0)
+    {
+      break;
+    }
+    else if(errno != EINTR)
+    {
+      break;
     }
   }
-  pthread_rwlock_unlock(&mac_fd_spawn_lock);
-  return result;
+  return total_num_bytes_read;
+}
+
+internal U64
+file_write(File file, Rng1U64 rng, void *data)
+{
+  if(file_match(file, file_zero())) { return 0; }
+  int fd = (int)file.u64[0];
+  U64 total_num_bytes_to_write = dim_1u64(rng);
+  U64 total_num_bytes_written = 0;
+  U64 total_num_bytes_left_to_write = total_num_bytes_to_write;
+  for(;total_num_bytes_left_to_write > 0;)
+  {
+    int write_result = pwrite(fd, (U8 *)data + total_num_bytes_written, total_num_bytes_left_to_write, rng.min + total_num_bytes_written);
+    if(write_result >= 0)
+    {
+      total_num_bytes_written += write_result;
+      total_num_bytes_left_to_write -= write_result;
+    }
+    else if(errno != EINTR)
+    {
+      break;
+    }
+  }
+  return total_num_bytes_written;
 }
 
 internal B32
@@ -294,504 +1081,500 @@ file_reserve_size(File file, U64 size)
     store.fst_flags   = F_ALLOCATECONTIG|F_ALLOCATEALL;
     store.fst_posmode = F_PEOFPOSMODE;
     store.fst_length  = (off_t)size;
-    result = fcntl(posix_fd_from_file(file), F_PREALLOCATE, &store) == 0;
+    result = fcntl((int)file.u64[0], F_PREALLOCATE, &store) == 0;
     if ( ! result) {
       store.fst_flags = F_ALLOCATEALL;
-      result = fcntl(posix_fd_from_file(file), F_PREALLOCATE, &store) == 0;
+      result = fcntl((int)file.u64[0], F_PREALLOCATE, &store) == 0;
     }
   }
+  return result;
+}
+
+internal B32
+file_set_times(File file, DateTime date_time)
+{
+  if(file_match(file, file_zero())) { return 0; }
+  int fd = (int)file.u64[0];
+  timespec time = mac_timespec_from_date_time(date_time);
+  timespec times[2] = {time, time};
+  int futimens_result = futimens(fd, times);
+  B32 good = (futimens_result != -1);
+  return good;
+}
+
+internal FileProperties
+properties_from_file(File file)
+{
+  if(file_match(file, file_zero())) { return (FileProperties){0}; }
+  int fd = (int)file.u64[0];
+  struct stat fd_stat = {0};
+  int fstat_result = fstat(fd, &fd_stat);
+  FileProperties props = {0};
+  if(fstat_result != -1)
+  {
+    props = mac_file_properties_from_stat(&fd_stat);
+  }
+  return props;
+}
+
+internal FileID
+id_from_file(File file)
+{
+  if(file_match(file, file_zero())) { return (FileID){0}; }
+  int fd = (int)file.u64[0];
+  struct stat fd_stat = {0};
+  int fstat_result = fstat(fd, &fd_stat);
+  FileID id = {0};
+  if(fstat_result != -1)
+  {
+    id.v[0] = fd_stat.st_dev;
+    id.v[1] = fd_stat.st_ino;
+  }
+  return id;
+}
+
+internal B32
+delete_file_at_path(String8 path)
+{
+  Temp scratch = scratch_begin(0, 0);
+  B32 result = 0;
+  String8 path_copy = push_str8_copy(scratch.arena, path);
+  if(remove((char *)path_copy.str) != -1)
+  {
+    result = 1;
+  }
+  scratch_end(scratch);
   return result;
 }
 
 internal B32
 copy_file_path(String8 dst, String8 src)
 {
-  Temp scratch = scratch_begin(0, 0);
-
-  String8 dst_copy = str8_copy(scratch.arena, dst);
-  File    source   = file_open(AccessFlag_Read, src);
-  int     src_fd   = posix_fd_from_file(source);
-  int     dest     = src_fd >= 0 ? open((char *)dst_copy.str, O_WRONLY|O_CREAT|O_CLOEXEC, 0666) : -1;
-  B32     result   = 0;
-  if (dest >= 0) {
-    struct stat a, b;
-    if (fstat(src_fd, &a) == 0                          &&
-        fstat(dest, &b) == 0                            &&
-        !(a.st_dev == b.st_dev && a.st_ino == b.st_ino) &&
-        ftruncate(dest, 0) == 0) {
-      result = fcopyfile(src_fd, dest, 0, COPYFILE_DATA|COPYFILE_STAT) == 0;
+  B32 result = 0;
+  File src_h = file_open(AccessFlag_Read, src);
+  File dst_h = file_open(AccessFlag_Write, dst);
+  if(!file_match(src_h, file_zero()) &&
+     !file_match(dst_h, file_zero()))
+  {
+    int src_fd = (int)src_h.u64[0];
+    int dst_fd = (int)dst_h.u64[0];
+    FileProperties src_props = properties_from_file(src_h);
+    U64 size = src_props.size;
+    U64 bytes_left_to_copy = size;
+    U8 buffer[64*1024];
+    for(;bytes_left_to_copy > 0;)
+    {
+      U64 read_size = Min(sizeof(buffer), bytes_left_to_copy);
+      ssize_t read_result = read(src_fd, buffer, read_size);
+      if(read_result <= 0)
+      {
+        break;
+      }
+      ssize_t write_result = write(dst_fd, buffer, (U64)read_result);
+      if(write_result != read_result)
+      {
+        break;
+      }
+      bytes_left_to_copy -= (U64)read_result;
     }
-    if (close(dest) != 0) {
-      result = 0;
-    }
+    result = (bytes_left_to_copy == 0);
   }
-  file_close(source);
+  file_close(src_h);
+  file_close(dst_h);
+  return result;
+}
 
+internal B32
+move_file_path(String8 dst, String8 src)
+{
+  B32 good = 0;
+  Temp scratch = scratch_begin(0, 0);
+  {
+    char *src_cstr = (char *)str8_copy(scratch.arena, src).str;
+    char *dst_cstr = (char *)str8_copy(scratch.arena, dst).str;
+    int rename_result = rename(src_cstr, dst_cstr);
+    good = (rename_result != -1);
+  }
+  scratch_end(scratch);
+  return good;
+}
+
+internal String8
+full_path_from_path(Arena *arena, String8 path)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  String8 path_copy = str8_copy(scratch.arena, path);
+  char buffer[PATH_MAX] = {0};
+  realpath((char *)path_copy.str, buffer);
+  String8 result = str8_copy(arena, str8_cstring(buffer));
   scratch_end(scratch);
   return result;
 }
 
-internal void *
-mac_map_view(int fd, AccessFlags flags, Rng1U64 range)
+internal B32
+file_path_exists(String8 path)
 {
-  void *result = 0;
-  if (range.max > range.min && range.max <= max_S64) {
-    U64   page        = get_system_info()->page_size;
-    U64   offset      = range.min % page;
-    U64   base_offset = range.min - offset;
-    void *base        = mmap(0, range.max - base_offset, posix_prot_from_access_flags(flags), MAP_SHARED, fd, (off_t)base_offset);
-    if (base != MAP_FAILED) {
-      result = (U8 *)base + offset;
-    }
+  Temp scratch = scratch_begin(0, 0);
+  String8 path_copy = push_str8_copy(scratch.arena, path);
+  int access_result = access((char *)path_copy.str, F_OK);
+  B32 result = 0;
+  if(access_result == 0)
+  {
+    result = 1;
   }
+  scratch_end(scratch);
   return result;
 }
 
-internal void
-mac_unmap_view(void *ptr, Rng1U64 range)
+internal B32
+folder_path_exists(String8 path)
 {
-  if (ptr && range.max > range.min) {
-    U64 offset = range.min % get_system_info()->page_size;
-    munmap((U8 *)ptr - offset, range.max - range.min + offset);
+  Temp scratch = scratch_begin(0, 0);
+  B32 exists = 0;
+  String8  path_copy = str8_copy(scratch.arena, path);
+  DIR *handle = opendir((char *)path_copy.str);
+  if(handle)
+  {
+    closedir(handle);
+    exists = 1;
   }
+  scratch_end(scratch);
+  return exists;
 }
+
+internal FileProperties
+properties_from_file_path(String8 path)
+{
+  Temp scratch = scratch_begin(0, 0);
+  String8 path_copy = str8_copy(scratch.arena, path);
+  struct stat f_stat = {0};
+  int stat_result = stat((char *)path_copy.str, &f_stat);
+  FileProperties props = {0};
+  if(stat_result != -1)
+  {
+    props = mac_file_properties_from_stat(&f_stat);
+  }
+  scratch_end(scratch);
+  return props;
+}
+
+//- file maps
 
 internal FileMap
 file_map_open(AccessFlags flags, File file)
 {
-  MAC_Entity *entity = 0;
-  int         fd     = posix_fd_from_file(file);
-  if (fd >= 0) {
-    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (dup_fd >= 0) {
-      entity                 = mac_entity_alloc(MAC_EntityKind_FileMap);
-      entity->file_map.fd    = dup_fd;
-      entity->file_map.flags = flags;
-    }
-  }
-  FileMap result = {(U64)entity};
-  return result;
+  FileMap map = {file.u64[0]};
+  return map;
 }
 
 internal void
 file_map_close(FileMap map)
 {
-  MAC_Entity *entity = (MAC_Entity *)map.u64[0];
-  if (entity) {
-    close(entity->file_map.fd);
-    mac_entity_release(entity);
-  }
+  // NOTE: nothing to do; `map` handles are the same as `file` handles in
+  // the mac implementation (on Windows they require separate handles)
 }
 
 internal void *
 file_map_view_open(FileMap map, AccessFlags flags, Rng1U64 range)
 {
-  MAC_Entity  *entity = (MAC_Entity *)map.u64[0];
-  AccessFlags  access = flags & (AccessFlag_Read|AccessFlag_Write|AccessFlag_Execute);
-  void        *result = entity && !(access & ~entity->file_map.flags) ? mac_map_view(entity->file_map.fd, access, range) : 0;
-  return result;
+  if(MemoryIsZeroStruct(&map)) { return 0; }
+  int fd = (int)map.u64[0];
+  int prot_flags = 0;
+  if(flags & AccessFlag_Write) { prot_flags |= PROT_WRITE; }
+  if(flags & AccessFlag_Read)  { prot_flags |= PROT_READ; }
+  int map_flags = MAP_PRIVATE;
+  void *base = mmap(0, dim_1u64(range), prot_flags, map_flags, fd, range.min);
+  if(base == MAP_FAILED)
+  {
+    base = 0;
+  }
+  return base;
 }
 
 internal void
 file_map_view_close(FileMap map, void *ptr, Rng1U64 range)
 {
-  mac_unmap_view(ptr, range);
+  munmap(ptr, dim_1u64(range));
 }
 
-internal SharedMemory
-shared_memory_alloc(U64 size, String8 name)
+//- directory iteration
+
+internal FileIter *
+file_iter_begin(Arena *arena, String8 path, FileIterFlags flags)
 {
-  MAC_Entity *entity = size && size <= max_S64 ? mac_entity_alloc(MAC_EntityKind_SharedMemory) : 0;
-  if (entity) {
-    Guid unique = make_guid();
-    mac_ipc_name(entity->shared_memory.name, 'm', name.size ? name : str8((U8 *)&unique, sizeof(unique)));
-
-    entity->shared_memory.fd    = shm_open(entity->shared_memory.name, O_RDWR|O_CREAT|O_EXCL, 0600);
-    entity->shared_memory.owner = entity->shared_memory.fd >= 0;
-    if (entity->shared_memory.fd < 0 && name.size && errno == EEXIST) {
-      entity->shared_memory.fd = shm_open(entity->shared_memory.name, O_RDWR, 0600);
-    }
-
-    B32 ok = entity->shared_memory.fd >= 0;
-    if (ok) {
-      ok = fcntl(entity->shared_memory.fd, F_SETFD, FD_CLOEXEC) == 0;
-    }
-    if (ok && entity->shared_memory.owner) {
-      ok = ftruncate(entity->shared_memory.fd, (off_t)size) == 0;
-    }
-    if (ok && !entity->shared_memory.owner) {
-      struct stat st;
-      ok = fstat(entity->shared_memory.fd, &st) == 0 && st.st_size >= (off_t)size;
-    }
-    if (entity->shared_memory.owner && (!name.size || !ok)) {
-      shm_unlink(entity->shared_memory.name);
-      entity->shared_memory.owner = 0;
-    }
-    if ( ! ok) {
-      if (entity->shared_memory.fd >= 0) {
-        close(entity->shared_memory.fd);
-      }
-      mac_entity_release(entity);
-      entity = 0;
-    }
+  FileIter *base_iter = push_array(arena, FileIter, 1);
+  base_iter->flags = flags;
+  MAC_FileIter *iter = (MAC_FileIter *)base_iter->memory;
+  {
+    String8 path_copy = path.size == 0 ? str8_lit("/") : push_str8_copy(arena, path);
+    iter->dir = opendir((char *)path_copy.str);
+    iter->path = path_copy;
   }
-  SharedMemory result = {(U64)entity};
-  return result;
-}
-
-internal SharedMemory
-shared_memory_open(String8 name)
-{
-  MAC_Entity *entity = name.size ? mac_entity_alloc(MAC_EntityKind_SharedMemory) : 0;
-  if (entity) {
-    mac_ipc_name(entity->shared_memory.name, 'm', name);
-    entity->shared_memory.fd = shm_open(entity->shared_memory.name, O_RDWR, 0600);
-    if (entity->shared_memory.fd < 0 || fcntl(entity->shared_memory.fd, F_SETFD, FD_CLOEXEC) != 0) {
-      if (entity->shared_memory.fd >= 0) {
-        close(entity->shared_memory.fd);
-      }
-      mac_entity_release(entity);
-      entity = 0;
-    }
-  }
-  SharedMemory result = {(U64)entity};
-  return result;
-}
-
-internal void
-shared_memory_close(SharedMemory handle)
-{
-  MAC_Entity *entity = (MAC_Entity *)handle.u64[0];
-  if (entity) {
-    if (entity->shared_memory.owner) {
-      shm_unlink(entity->shared_memory.name);
-    }
-    close(entity->shared_memory.fd);
-    mac_entity_release(entity);
-  }
-}
-
-internal void *
-shared_memory_view_open(SharedMemory handle, Rng1U64 range)
-{
-  MAC_Entity *entity = (MAC_Entity *)handle.u64[0];
-  return entity ? mac_map_view(entity->shared_memory.fd, AccessFlag_Read|AccessFlag_Write, range) : 0;
-}
-
-internal void
-shared_memory_view_close(SharedMemory handle, void *ptr, Rng1U64 range)
-{
-  mac_unmap_view(ptr, range);
-}
-
-////////////////////////////////
-//~ Processes
-
-internal void
-mac_process_release(MAC_Entity *entity)
-{
-  if (posix_completion_release(&entity->process.completion)) {
-    mac_entity_release(entity);
-  }
-}
-
-internal void *
-mac_process_reaper(void *ptr)
-{
-  MAC_Entity *entity = ptr;
-  siginfo_t   info   = {0};
-  int         code   = POSIX_RETRY_ON_EINTR(waitid(P_PID, (id_t)entity->process.pid, &info, WEXITED|WNOWAIT));
-
-  pthread_mutex_lock(&entity->process.completion.mutex);
-  entity->process.exit_code = max_U64;
-  if (code == 0 && info.si_pid == entity->process.pid) {
-    if (info.si_code == CLD_EXITED) {
-      entity->process.exit_code = info.si_status;
-    } else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
-      entity->process.exit_code = 128 + info.si_status;
-    }
-    entity->process.completion.done = 1;
-    pthread_cond_broadcast(&entity->process.completion.cv);
-    // reap immediately unless a group still pins the PID/PGID; otherwise the
-    // last mac_process_group_ref_drop performs the non-blocking reap
-    if (entity->process.group_refs == 0 && !entity->process.reaped) {
-      while (waitpid(entity->process.pid, 0, 0) < 0 && errno == EINTR) {}
-      entity->process.reaped = 1;
-    }
-  } else {
-    // a host must not independently reap our children or ignore SIGCHLD;
-    // on observation failure, disable identity-based operations before a
-    // fallback waitpid, and do not hold the mutex across a possible long wait
-    entity->process.reaped = 1;
-    pthread_mutex_unlock(&entity->process.completion.mutex);
-
-    int   status = 0;
-    pid_t waited = POSIX_RETRY_ON_EINTR(waitpid(entity->process.pid, &status, 0));
-    pthread_mutex_lock(&entity->process.completion.mutex);
-    if (waited == entity->process.pid) {
-      if (WIFEXITED(status)) {
-        entity->process.exit_code = WEXITSTATUS(status);
-      } else if (WIFSIGNALED(status)) {
-        entity->process.exit_code = 128 + WTERMSIG(status);
-      }
-    }
-    entity->process.completion.done = 1;
-    pthread_cond_broadcast(&entity->process.completion.cv);
-  }
-  pthread_mutex_unlock(&entity->process.completion.mutex);
-  mac_process_release(entity);
-  return 0;
-}
-
-internal void
-mac_process_group_ref_drop(MAC_Entity *entity)
-{
-  pthread_mutex_lock(&entity->process.completion.mutex);
-  entity->process.group_refs -= 1;
-  if (entity->process.group_refs == 0 && entity->process.completion.done && !entity->process.reaped) {
-    while (waitpid(entity->process.pid, 0, 0) < 0 && errno == EINTR) {}
-    entity->process.reaped = 1;
-  }
-  pthread_mutex_unlock(&entity->process.completion.mutex);
-  mac_process_release(entity);
+  return base_iter;
 }
 
 internal B32
-mac_process_signal(MAC_Entity *entity, int signal, B32 whole_group)
+file_iter_next(Arena *arena, FileIter *iter, FileInfo *info_out)
 {
-  B32 result = 0;
-  if (entity) {
-    pthread_mutex_lock(&entity->process.completion.mutex);
-    B32 signal_group = whole_group && entity->process.owns_group;
-    if ( ! entity->process.reaped && (signal_group || !entity->process.completion.done)) {
-      result = kill(signal_group ? -entity->process.pid : entity->process.pid, signal) == 0;
+  B32 good = 0;
+  MAC_FileIter *mac_iter = (MAC_FileIter *)iter->memory;
+  for(;mac_iter->dir != 0;)
+  {
+    // get next entry
+    mac_iter->dp = readdir(mac_iter->dir);
+    good = (mac_iter->dp != 0);
+
+    // unpack entry info
+    struct stat st = {0};
+    int stat_result = 0;
+    if(good)
+    {
+      Temp scratch = scratch_begin(&arena, 1);
+      String8 full_path = push_str8f(scratch.arena, "%S/%s", mac_iter->path, mac_iter->dp->d_name);
+      stat_result = stat((char *)full_path.str, &st);
+      scratch_end(scratch);
     }
-    pthread_mutex_unlock(&entity->process.completion.mutex);
+
+    // determine if filtered
+    B32 filtered = 0;
+    if(good)
+    {
+      filtered = ((st.st_mode == S_IFDIR && iter->flags & FileIterFlag_SkipFolders) ||
+                  (st.st_mode == S_IFREG && iter->flags & FileIterFlag_SkipFiles) ||
+                  (mac_iter->dp->d_name[0] == '.' && mac_iter->dp->d_name[1] == 0) ||
+                  (mac_iter->dp->d_name[0] == '.' && mac_iter->dp->d_name[1] == '.' && mac_iter->dp->d_name[2] == 0));
+    }
+
+    // output & exit, if good & unfiltered
+    if(good && !filtered)
+    {
+      info_out->name = push_str8_copy(arena, str8_cstring(mac_iter->dp->d_name));
+      if(stat_result != -1)
+      {
+        info_out->props = mac_file_properties_from_stat(&st);
+      }
+      break;
+    }
+
+    // exit if not good
+    if(!good)
+    {
+      break;
+    }
   }
+  return good;
+}
+
+internal void
+file_iter_end(FileIter *iter)
+{
+  MAC_FileIter *mac_iter = (MAC_FileIter *)iter->memory;
+  if(mac_iter->dir != 0)
+  {
+    closedir(mac_iter->dir);
+  }
+}
+
+//- directory creation
+
+internal B32
+make_directory(String8 path)
+{
+  Temp scratch = scratch_begin(0, 0);
+  B32 result = 0;
+  String8 path_copy = push_str8_copy(scratch.arena, path);
+  if(mkdir((char *)path_copy.str, 0755) != -1)
+  {
+    result = 1;
+  }
+  else if(errno == EEXIST)
+  {
+    result = folder_path_exists(path);
+  }
+  scratch_end(scratch);
   return result;
 }
 
-internal U64
-mac_env_key_size(char *entry)
+////////////////////////////////
+//~ @per_os_impl Aborting
+
+internal void
+abort_self(U64 exit_code)
 {
-  char *equal = strchr(entry, '=');
-  return equal ? (U64)(equal - entry) : strlen(entry);
+  exit((int)exit_code);
 }
+
+////////////////////////////////
+//~ @per_os_impl Process Info
+
+internal ProcessInfo *
+get_process_info(void)
+{
+  return &mac_state.process_info;
+}
+
+internal String8
+get_current_path(Arena *arena)
+{
+  char *cwdir = getcwd(0, 0);
+  String8 string = str8_copy(arena, str8_cstring(cwdir));
+  free(cwdir);
+  return string;
+}
+
+internal U32
+get_process_start_time_unix(void)
+{
+  return now_time_unix();
+}
+
+////////////////////////////////
+//~ @per_os_impl Child Processes
 
 internal Process
 process_launch(ProcessLaunchParams *params)
 {
-  Process result = {0};
-
-  // native console tools only: no debugger attachment or new terminal UI
-  if (params->cmd_line.first && !params->debug_subprocesses) {
+  Process handle = {0};
+  posix_spawn_file_actions_t file_actions = {0};
+  int file_actions_init_code = posix_spawn_file_actions_init(&file_actions);
+  if(file_actions_init_code == 0)
+  {
     Temp scratch = scratch_begin(0, 0);
-
-    // make argv
-    char **argv      = push_array(scratch.arena, char *, params->cmd_line.node_count + 1);
-    U64    arg_count = 0;
-    for EachNode(node, String8Node, params->cmd_line.first) {
-      argv[arg_count++] = (char *)str8_copy(scratch.arena, node->string).str;
+    if(params->path.size != 0)
+    {
+      int chdir_code = posix_spawn_file_actions_addchdir_np(&file_actions, (char *)push_cstr(scratch.arena, params->path).str);
+      Assert(chdir_code == 0);
     }
-
-    // count inherited environments
-    char **inherited       = *_NSGetEnviron();
-    U64    inherited_count = 0;
-    if (params->inherit_env) {
-      while (inherited && inherited[inherited_count]) {
-        inherited_count += 1;
-      }
+    if(!file_match(params->stdout_file, file_zero()))
+    {
+      posix_spawn_file_actions_adddup2(&file_actions, (int)params->stdout_file.u64[0], STDOUT_FILENO);
     }
-
-    // make environments
-    char **env       = push_array(scratch.arena, char *, inherited_count + params->env.node_count + 1);
-    U64    env_count = inherited_count;
-    for EachIndex(i, inherited_count) {
-      env[i] = (char *)str8_copy(scratch.arena, str8_cstring(inherited[i])).str;
+    if(!file_match(params->stderr_file, file_zero()))
+    {
+      posix_spawn_file_actions_adddup2(&file_actions, (int)params->stderr_file.u64[0], STDERR_FILENO);
     }
-    for EachNode(node, String8Node, params->env.first) {
-      char *entry    = (char *)str8_copy(scratch.arena, node->string).str;
-      U64   key_size = mac_env_key_size(entry);
-      if (key_size == 0 || entry[key_size] != '=') {
-        continue;
-      }
-      U64 slot = 0;
-      while (slot < env_count) {
-        if (mac_env_key_size(env[slot]) == key_size && memcmp(env[slot], entry, key_size) == 0) {
-          break;
-        }
-        slot += 1;
-      }
-      env[slot] = entry;
-      if (slot == env_count) {
-        env_count += 1;
-      }
+    if(!file_match(params->stdin_file, file_zero()))
+    {
+      posix_spawn_file_actions_adddup2(&file_actions, (int)params->stdin_file.u64[0], STDIN_FILENO);
     }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t          attr;
-    B32 actions_ok = posix_spawn_file_actions_init(&actions) == 0;
-    B32 attr_ok    = posix_spawnattr_init(&attr) == 0;
-    B32 ok         = actions_ok && attr_ok;
-    if (ok && params->path.size) {
-      char *path = (char *)str8_copy(scratch.arena, params->path).str;
-      ok = posix_spawn_file_actions_addchdir_np(&actions, path) == 0;
-    }
-
-    // duplicate first, outside 0..2, so crossed standard streams cannot clobber
-    // each other's sources and CLOEXEC originals work even when already 0..2
-    File files[3]  = {params->stdin_file, params->stdout_file, params->stderr_file};
-    int  copies[3] = {-1, -1, -1};
-    for (int i = 0; ok && i < 3; i += 1) {
-      int fd = posix_fd_from_file(files[i]);
-      if (fd >= 0) {
-        copies[i] = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        ok = copies[i] >= 0 && posix_spawn_file_actions_adddup2(&actions, copies[i], i) == 0;
-        if (ok) {
-          ok = posix_spawn_file_actions_addclose(&actions, copies[i]) == 0;
+    posix_spawnattr_t attr = {0};
+    int attr_init_code = posix_spawnattr_init(&attr);
+    if(attr_init_code == 0)
+    {
+      // package argv
+      char **argv = push_array(scratch.arena, char *, params->cmd_line.node_count + 1);
+      {
+        argv[0] = (char *)push_cstr(scratch.arena, params->cmd_line.first->string).str;
+        U64 arg_idx = 1;
+        for EachNode(n, String8Node, params->cmd_line.first->next)
+        {
+          argv[arg_idx] = (char *)push_cstr(scratch.arena, n->string).str;
+          arg_idx += 1;
         }
       }
-    }
-    for (int i = 0; ok && i < 3; i += 1) {
-      int fd     = posix_fd_from_file(files[i]);
-      B32 unique = fd > STDERR_FILENO;
-      for EachIndex(j, i) {
-        if (fd == posix_fd_from_file(files[j])) {
-          unique = 0;
-        }
-      }
-      if (unique) {
-        ok = posix_spawn_file_actions_addclose(&actions, fd) == 0;
-      }
-    }
 
-    B32 owns_group = params->process_group.u64[0] != 0 || params->new_console;
-    if (ok) {
-      // ordinary children inherit the terminal's process group, moving them
-      // to a background group could stop terminal reads with SIGTTIN
-      short flags = POSIX_SPAWN_SETSIGMASK|POSIX_SPAWN_SETSIGDEF;
-      if (owns_group) {
-        flags |= POSIX_SPAWN_SETPGROUP;
+      // package envp
+      char **envp = 0;
+      if(params->inherit_env)
+      {
+        envp = mac_state.default_env;
       }
-      sigset_t empty, defaults;
-      sigemptyset(&empty);
-      sigemptyset(&defaults);
-      sigaddset(&defaults, SIGPIPE);
-      sigaddset(&defaults, SIGINT);
-      sigaddset(&defaults, SIGQUIT);
-      ok = ((!owns_group || posix_spawnattr_setpgroup(&attr, 0) == 0) &&
-             posix_spawnattr_setsigmask(&attr, &empty) == 0 &&
-             posix_spawnattr_setsigdefault(&attr, &defaults) == 0 &&
-             posix_spawnattr_setflags(&attr, flags) == 0);
-    }
-
-    MAC_Entity *entity = ok ? mac_entity_alloc(MAC_EntityKind_Process) : 0;
-    if (entity && !posix_completion_init(&entity->process.completion)) {
-      mac_entity_release(entity);
-      entity = 0;
-    }
-    if (entity) {
-      entity->process.owns_group = owns_group;
-      B32 reserved_group = params->process_group.u64[0] != 0;
-      if (reserved_group) {
-        // no worker can observe the object yet, reserve both an identity pin
-        // and its lifetime ref before launching even a very short-lived child
-        entity->process.group_refs       = 1;
-        entity->process.completion.refs += 1;
-      }
-      pthread_rwlock_rdlock(&mac_fd_spawn_lock);
-      ok = posix_spawnp(&entity->process.pid, argv[0], &actions, &attr, argv, env) == 0;
-      pthread_rwlock_unlock(&mac_fd_spawn_lock);
-      if (ok && !posix_detached_launch(mac_process_reaper, entity)) {
-        if (entity->process.owns_group) {
-          kill(-entity->process.pid, SIGKILL);
+      else
+      {
+        envp = push_array(scratch.arena, char *, params->env.node_count + 2);
+        U64 env_idx = 0;
+        for EachNode(n, String8Node, params->env.first)
+        {
+          envp[env_idx] = (char *)push_cstr(scratch.arena, n->string).str;
+          env_idx += 1;
         }
-        kill(entity->process.pid, SIGKILL);
-        while (waitpid(entity->process.pid, 0, 0) < 0 && errno == EINTR) {}
-        ok = 0;
       }
 
-      if (ok) {
-        result.u64[0] = (U64)entity;
-        B32 attached = !reserved_group || process_group_add(params->process_group, result);
-        // on attachment failure, kill descendants while the reservation still
-        // pins even an already-exited leader
-        if ( ! attached) {
-          mac_process_signal(entity, SIGKILL, 1);
-        }
-        if (reserved_group) {
-          mac_process_group_ref_drop(entity);
-        }
-        if ( ! attached) {
-          process_join(result, max_U64, 0);
-          result.u64[0] = 0;
-        }
-      } else {
-        // group registration happens only after the reaper starts
-        if (reserved_group) {
-          mac_process_group_ref_drop(entity);
-        }
-        mac_process_release(entity);
-        mac_process_release(entity);
+      // spawn process
+      pid_t pid = 0;
+      // Match Linux: bare names use PATH; explicit paths retain their meaning.
+      // macOS spawnp can misreport relative-path success when the child cwd differs.
+      int spawn_code = (strchr(argv[0], '/') != 0
+                        ? posix_spawn(&pid, argv[0], &file_actions, &attr, argv, envp)
+                        : posix_spawnp(&pid, argv[0], &file_actions, &attr, argv, envp));
+      if(spawn_code == 0)
+      {
+        handle.u64[0] = (U64)pid;
       }
-    }
 
-    for EachIndex(i, 3) {
-      if (copies[i] >= 0) {
-        close(copies[i]);
-      }
-    }
-    if (actions_ok) {
-      posix_spawn_file_actions_destroy(&actions);
-    }
-    if (attr_ok) {
-      posix_spawnattr_destroy(&attr);
+      // clean up attributes
+      int attr_destroy_code = posix_spawnattr_destroy(&attr);
     }
     scratch_end(scratch);
-  }
 
-  return result;
+    // clean up file actions
+    int file_actions_destroy_code = posix_spawn_file_actions_destroy(&file_actions);
+  }
+  return handle;
 }
 
 internal U64
 pid_from_process(Process process)
 {
-  MAC_Entity *entity = (MAC_Entity *)process.u64[0];
-  return entity ? (U64)entity->process.pid : 0;
-}
-
-internal B32
-process_poll(Process process, U64 *exit_code_out)
-{
-  MAC_Entity *entity = (MAC_Entity *)process.u64[0];
-  B32         result = 0;
-  if (entity) {
-    pthread_mutex_lock(&entity->process.completion.mutex);
-    result = entity->process.completion.done;
-    if (result && exit_code_out) {
-      *exit_code_out = entity->process.exit_code;
-    }
-    pthread_mutex_unlock(&entity->process.completion.mutex);
-  }
+  U64 result = process.u64[0];
   return result;
-}
-
-internal B32
-process_is_active(Process process)
-{
-  return process.u64[0] && !process_poll(process, 0);
 }
 
 internal B32
 process_join(Process process, U64 endt_us, U64 *exit_code_out)
 {
-  MAC_Entity *entity = (MAC_Entity *)process.u64[0];
-  B32         result = entity && posix_completion_wait(&entity->process.completion, endt_us);
-  if (result) {
-    if (exit_code_out) {
-      *exit_code_out = entity->process.exit_code;
+  pid_t pid = (pid_t)process.u64[0];
+  B32 result = 0;
+  int status = 0;
+  if(endt_us == 0)
+  {
+    if(kill(pid, 0) >= 0)
+    {
+      result = (errno == ENOENT);
+      if(result)
+      {
+        waitpid(pid, &status, 0);
+      }
     }
-    mac_process_release(entity);
+  }
+  else if(endt_us == max_U64)
+  {
+    for(;;)
+    {
+      int w = waitpid(pid, &status, 0);
+      if(w == -1)
+      {
+        if(errno == EINTR)
+        {
+          continue;
+        }
+        break;
+      }
+      if(WIFEXITED(status) || WIFSTOPPED(status) || WIFSIGNALED(status))
+      {
+        result = 1;
+        break;
+      }
+    }
+  }
+  else
+  {
+    NotImplemented;
+  }
+  if(result && exit_code_out != 0)
+  {
+    if(WIFEXITED(status))
+    {
+      *exit_code_out = (U64)WEXITSTATUS(status);
+    }
+    else if(WIFSIGNALED(status))
+    {
+      *exit_code_out = (U64)(128 + WTERMSIG(status));
+    }
+    else if(WIFSTOPPED(status))
+    {
+      *exit_code_out = (U64)(128 + WSTOPSIG(status));
+    }
   }
   return result;
 }
@@ -799,229 +1582,248 @@ process_join(Process process, U64 endt_us, U64 *exit_code_out)
 internal void
 process_detach(Process process)
 {
-  MAC_Entity *entity = (MAC_Entity *)process.u64[0];
-  if (entity) {
-    mac_process_release(entity);
-  }
+  // no need to close pid
 }
 
 internal B32
 process_kill(Process process)
 {
-  return mac_process_signal((MAC_Entity *)process.u64[0], SIGKILL, 0);
-}
-
-internal B32
-process_send_ctrl_c(Process process)
-{
-  return mac_process_signal((MAC_Entity *)process.u64[0], SIGINT, 1);
-}
-
-internal ProcessGroup
-process_group_make(B32 kill_on_close)
-{
-  MAC_Entity *entity = mac_entity_alloc(MAC_EntityKind_ProcessGroup);
-  if (pthread_mutex_init(&entity->process_group.mutex, 0) != 0) {
-    mac_entity_release(entity);
-    entity = 0;
-  }
-  if (entity) {
-    entity->process_group.kill_on_close = kill_on_close;
-  }
-  ProcessGroup result = {(U64)entity};
-  return result;
-}
-
-internal B32
-process_group_add(ProcessGroup group, Process process)
-{
-  MAC_Entity *group_entity = (MAC_Entity *)group.u64[0];
-  MAC_Entity *child_entity = (MAC_Entity *)process.u64[0];
-  MAC_Entity *node         = group_entity && child_entity ? mac_entity_alloc(MAC_EntityKind_ProcessGroupNode) : 0;
-  B32         result       = 0;
-  if (node) {
-    pthread_mutex_lock(&group_entity->process_group.mutex);
-    pthread_mutex_lock(&child_entity->process.completion.mutex);
-    // an ordinary inherited-group child cannot safely be regrouped after
-    // exec. Nor can an already-reaped leader provide a stable PGID identity
-    if (child_entity->process.owns_group && !child_entity->process.reaped) {
-      child_entity->process.group_refs      += 1;
-      child_entity->process.completion.refs += 1;
-      node->process_group_node.process       = child_entity;
-      node->process_group_node.next          = group_entity->process_group.first;
-      group_entity->process_group.first      = node;
-      result                                 = 1;
-    }
-    pthread_mutex_unlock(&child_entity->process.completion.mutex);
-    pthread_mutex_unlock(&group_entity->process_group.mutex);
-    if ( ! result) {
-      mac_entity_release(node);
-    }
-  }
-  return result;
-}
-
-internal void
-process_group_close(ProcessGroup group)
-{
-  MAC_Entity *group_entity = (MAC_Entity *)group.u64[0];
-  if (group_entity) {
-    // signal before releasing any pins: completed leaders still identify the
-    // groups containing their descendants; escaped setsid/setpgid descendants
-    // remain outside this best-effort logical group implementation
-    if (group_entity->process_group.kill_on_close) {
-      for (MAC_Entity *node = group_entity->process_group.first; node != 0; node = node->process_group_node.next) {
-        mac_process_signal(node->process_group_node.process, SIGKILL, 1);
-      }
-    }
-    MAC_Entity *node = group_entity->process_group.first;
-    while (node) {
-      MAC_Entity *next = node->process_group_node.next;
-      mac_process_group_ref_drop(node->process_group_node.process);
-      mac_entity_release(node);
-      node = next;
-    }
-    pthread_mutex_destroy(&group_entity->process_group.mutex);
-    mac_entity_release(group_entity);
-  }
+  int error_code = kill((pid_t)process.u64[0], SIGKILL);
+  B32 is_killed = error_code == 0;
+  return is_killed;
 }
 
 ////////////////////////////////
-//~ System/Process Information and Entry Point
+//~ @per_os_impl Dynamically-Loaded Libraries
 
-internal void
-mac_system_init(void)
+internal Library
+library_open(String8 path)
 {
-  SystemInfo *info = &mac_state.system_info;
-  info->page_size              = (U64)getpagesize();
-  info->allocation_granularity = info->page_size;
-
-  int    cpus = 0;
-  size_t size = sizeof(cpus);
-  if (sysctlbyname("hw.logicalcpu", &cpus, &size, 0, 0) != 0 || cpus < 1) {
-    cpus = 1;
-  }
-  info->logical_processor_count = (U32)cpus;
-
-  size = sizeof(info->physical_memory_size);
-  if (sysctlbyname("hw.memsize", &info->physical_memory_size, &size, 0, 0) != 0) {
-    info->physical_memory_size = 0;
-  }
-
-  // there is no large-page allocation implementation in this backend
-  info->large_page_size = 0;
-  if (gethostname(mac_state.machine_name, sizeof(mac_state.machine_name) - 1) == 0) {
-    info->machine_name = str8_cstring(mac_state.machine_name);
-  }
-}
-
-internal SystemInfo *
-get_system_info(void)
-{
-  pthread_once(&mac_system_once, mac_system_init);
-  return &mac_state.system_info;
+  Temp scratch = scratch_begin(0, 0);
+  char *path_cstr = (char *)str8_copy(scratch.arena, path).str;
+  void *so = dlopen(path_cstr, RTLD_LAZY|RTLD_LOCAL);
+  Library lib = { (U64)so };
+  scratch_end(scratch);
+  return lib;
 }
 
 internal void
-mac_process_init(void)
+library_close(Library lib)
 {
-  get_system_info();
+  void *so = (void *)lib.u64;
+  dlclose(so);
+}
 
-  Arena       *arena = mac_state.arena = arena_alloc();
-  ProcessInfo *info  = &mac_state.process_info;
-  info->pid                 = (U32)getpid();
-  info->large_pages_allowed = 0;
+internal VoidProc *
+library_load_proc(Library lib, String8 name)
+{
+  Temp scratch = scratch_begin(0, 0);
+  void *so = (void *)lib.u64;
+  char *name_cstr = (char *)str8_copy(scratch.arena, name).str;
+  VoidProc *proc = (VoidProc *)dlsym(so, name_cstr);
+  scratch_end(scratch);
+  return proc;
+}
 
-  // query process start time
-  mac_state.start_time_unix = now_time_unix();
-  struct kinfo_proc proc      = {0};
-  size_t            proc_size = sizeof(proc);
-  int               mib[]     = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
-  if (sysctl(mib, 4, &proc, &proc_size, 0, 0) == 0 && proc_size == sizeof(proc)) {
-    mac_state.start_time_unix = (U32)proc.kp_proc.p_starttime.tv_sec;
-  }
+////////////////////////////////
+//~ Entry Point
 
-  info->initial_path = get_current_path(arena);
-
-  // find binary path
+internal void
+mac_signal_handler(int sig, siginfo_t *info, void *arg)
+{
+  local_persist volatile U32 first = 0;
+  if (ins_atomic_u32_eval_cond_assign(&first, 1, 0) != 0)
   {
-    Temp scratch = scratch_begin(&arena, 1);
-
-    uint32_t capacity = 0;
-    _NSGetExecutablePath(0, &capacity);
-    char *executable = push_array(scratch.arena, char, capacity);
-    if (_NSGetExecutablePath(executable, &capacity) == 0) {
-      info->binary_file_path = full_path_from_path(arena, str8_cstring(executable));
-      info->binary_path      = str8_chop_last_slash(info->binary_file_path);
+    for(;;)
+    {
+      sleep(UINT32_MAX);
     }
-
-    scratch_end(scratch);
   }
 
-  // set up user paths to user folders
+  local_persist void *ips[4096];
+  int ips_count = backtrace(ips, ArrayCount(ips));
+
+  fprintf(stderr, "A fatal signal was received: %s (%d). The process is terminating.\n", strsignal(sig), sig);
+  fprintf(stderr, "Create a new issue with this report at %s.\n\n", BUILD_ISSUES_LINK_STRING_LITERAL);
+  fprintf(stderr, "Callstack:\n");
+  for EachIndex(i, ips_count)
   {
-    Temp scratch = scratch_begin(&arena, 1);
+    Dl_info info = {0};
+    dladdr(ips[i], &info);
 
-    char          *home            = getenv("HOME");
-    struct passwd  user, *found    = 0;
-    U64            user_buffer_max = 16384;
-    char          *user_buffer     = push_array(scratch.arena, char, user_buffer_max);
-    if ((home == 0 || home[0] == 0) && getpwuid_r(getuid(), &user, user_buffer, user_buffer_max, &found) == 0 && found) {
-      home = found->pw_dir;
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd), "llvm-symbolizer --relative-address -f -e %s %lu", info.dli_fname, (unsigned long)ips[i] - (unsigned long)info.dli_fbase);
+    FILE *f = popen(cmd, "r");
+    if(f)
+    {
+      char func_name[256], file_name[256];
+      if(fgets(func_name, sizeof(func_name), f) && fgets(file_name, sizeof(file_name), f))
+      {
+        String8 func = str8_cstring(func_name);
+        if(func.size > 0) func.size -= 1;
+        String8 module = str8_skip_last_slash(str8_cstring(info.dli_fname));
+        String8 file   = str8_skip_last_slash(str8_cstring_capped(file_name, file_name + sizeof(file_name)));
+        if(file.size > 0) file.size -= 1;
+
+        B32 no_func = str8_match(func, str8_lit("??"), StringMatchFlag_RightSideSloppy);
+        B32 no_file = str8_match(file, str8_lit("??"), StringMatchFlag_RightSideSloppy);
+        if(no_func) { func = str8_zero(); }
+        if(no_file) { file = str8_zero(); }
+
+        fprintf(stderr, "%llu. [0x%016lx] %.*s%s%.*s %.*s\n", i+1, (unsigned long)ips[i], (int)module.size, module.str, (!no_func || !no_file) ? ", " : "", (int)func.size, func.str, (int)file.size, file.str);
+      }
+      pclose(f);
     }
-    if (home && home[0]) {
-      info->user_program_config_data_path = str8f(arena, "%s/Library/Application Support", home);
-      info->user_program_cache_data_path  = str8f(arena, "%s/Library/Caches", home);
-      info->user_program_logs_data_path   = str8f(arena, "%s/Library/Logs", home);
+    else
+    {
+      fprintf(stderr, "%llu. [0x%016lx] %s\n", i+1, (unsigned long)ips[i], info.dli_fname);
     }
-
-    scratch_end(scratch);
   }
+  fprintf(stderr, "\nVersion: %s%s\n\n", BUILD_VERSION_STRING_LITERAL, BUILD_GIT_HASH_STRING_LITERAL_APPEND);
 
-  // gather paths where possible load modules could be stored
-  if (info->binary_path.size) {
-    str8_list_push(arena, &info->module_load_paths, info->binary_path);
-  }
-  str8_list_push(arena, &info->module_load_paths, str8_lit("/usr/local/lib"));
-  str8_list_push(arena, &info->module_load_paths, str8_lit("/usr/lib"));
-
-  // copy environment
-  char **environment = *_NSGetEnviron();
-  for (U64 i = 0; environment && environment[i]; i += 1) {
-    str8_list_push(arena, &info->environment, str8_copy(arena, str8_cstring(environment[i])));
-  }
+  _exit(1);
 }
 
-internal ProcessInfo *
-get_process_info(void)
-{
-  pthread_once(&mac_process_once, mac_process_init);
-  return &mac_state.process_info;
-}
-
-internal U32
-get_process_start_time_unix(void)
-{
-  get_process_info();
-  return mac_state.start_time_unix;
-}
-
-internal void
-mac_base_init(void)
-{
-  get_system_info();
-  get_process_info();
-}
-
-#if !BASE_NOENTRY
 int
 main(int argc, char **argv)
 {
-  TCTX *tctx = tctx_alloc();
-  tctx_select(tctx);
-  mac_base_init();
+  // install signal handler for the crash call stacks
+  {
+    struct sigaction handler = { .sa_sigaction = mac_signal_handler, .sa_flags = SA_SIGINFO, };
+    sigfillset(&handler.sa_mask);
+    sigaction(SIGILL, &handler, NULL);
+    sigaction(SIGTRAP, &handler, NULL);
+    sigaction(SIGABRT, &handler, NULL);
+    sigaction(SIGFPE, &handler, NULL);
+    sigaction(SIGBUS, &handler, NULL);
+    sigaction(SIGSEGV, &handler, NULL);
+    sigaction(SIGQUIT, &handler, NULL);
+  }
+
+  //- set up OS layer
+  {
+    //- get statically-allocated system/process info
+    {
+      SystemInfo *info = &mac_state.system_info;
+      info->logical_processor_count = (U32)sysconf(_SC_NPROCESSORS_ONLN);
+      info->page_size               = (U64)getpagesize();
+      info->large_page_size         = info->page_size;
+      info->allocation_granularity  = info->page_size;
+    }
+    {
+      ProcessInfo *info = &mac_state.process_info;
+      info->pid = (U32)getpid();
+    }
+
+    //- set up thread context
+    TCTX *tctx = tctx_alloc();
+    tctx_select(tctx);
+
+    //- set up dynamically allocated state
+    mac_state.arena = arena_alloc();
+    mac_state.entity_arena = arena_alloc();
+    pthread_mutex_init(&mac_state.entity_mutex, 0);
+    atexit(mac_ipc_name_node_cleanup);
+
+    // cache default environment
+    {
+      U64 env_count = 0;
+      for(; environ[env_count] != 0; env_count += 1) {}
+      char **default_env = push_array(mac_state.arena, char *, env_count+1);
+      for EachIndex(idx, env_count)
+      {
+        default_env[idx] = (char *)str8_copy(mac_state.arena, str8_cstring(environ[idx])).str;
+      }
+      default_env[env_count] = 0;
+      mac_state.default_env_count = env_count;
+      mac_state.default_env       = default_env;
+    }
+
+    //- grab dynamically allocated system info
+    {
+      Temp scratch = scratch_begin(0, 0);
+      SystemInfo *info = &mac_state.system_info;
+
+      // get machine name
+      B32 got_final_result = 0;
+      U8 *buffer = 0;
+      int size = 0;
+      for(S64 cap = 4096, r = 0; r < 4; cap *= 2, r += 1)
+      {
+        scratch_end(scratch);
+        buffer = push_array(scratch.arena, U8, cap);
+        int gethostname_result = gethostname((char*)buffer, cap);
+        size = cstring8_length(buffer);
+        if(gethostname_result == 0 && size < cap)
+        {
+          got_final_result = 1;
+          break;
+        }
+      }
+
+      // save name to info
+      if(got_final_result && size > 0)
+      {
+        info->machine_name.size = size;
+        info->machine_name.str = push_array_no_zero(mac_state.arena, U8, info->machine_name.size + 1);
+        MemoryCopy(info->machine_name.str, buffer, info->machine_name.size);
+        info->machine_name.str[info->machine_name.size] = 0;
+      }
+
+      scratch_end(scratch);
+    }
+
+    //- grab dynamically allocated process info
+    {
+      Temp scratch = scratch_begin(0, 0);
+      ProcessInfo *info = &mac_state.process_info;
+
+      // grab binary path
+      {
+        // get self string
+        B32 got_final_result = 0;
+        U8 *buffer = 0;
+        int size = 0;
+        for(S64 cap = PATH_MAX, r = 0; r < 4; cap *= 2, r += 1)
+        {
+          scratch_end(scratch);
+          buffer = push_array_no_zero(scratch.arena, U8, cap);
+          U32 size32 = (U32)cap;
+          int result = _NSGetExecutablePath((char *)buffer, &size32);
+          size = cstring8_length(buffer);
+          if(result == 0 && size < cap)
+          {
+            got_final_result = 1;
+            break;
+          }
+        }
+
+        // save
+        if(got_final_result && size > 0)
+        {
+          String8 full_name = str8(buffer, size);
+          info->binary_file_path = push_str8_copy(mac_state.arena, full_name);
+          info->binary_path = str8_chop_last_slash(info->binary_file_path);
+        }
+      }
+
+      // grab initial directory
+      {
+        info->initial_path = get_current_path(mac_state.arena);
+      }
+
+      // grab program/user data paths
+      {
+        char *home = getenv("HOME");
+        info->user_program_config_data_path = str8f(mac_state.arena, "%s/Library/Application Support", home);
+        info->user_program_cache_data_path = str8f(mac_state.arena, "%s/Library/Caches", home);
+        info->user_program_logs_data_path = str8f(mac_state.arena, "%s/Library/Logs", home);
+      }
+
+      scratch_end(scratch);
+    }
+  }
+
+  //- call into "real" entry point
   main_thread_base_entry_point(argc, argv);
-  tctx_release(tctx);
-  return 0;
 }
-#endif // !BASE_NOENTRY

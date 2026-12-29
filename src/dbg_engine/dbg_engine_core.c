@@ -1047,7 +1047,7 @@ d_eval_from_leaf_identifier(String8 identifier, String8List qualifiers)
         U32 match_idx = 0;
         U32 unit_idx = 0;
         DI_Key preferred_dbgi_key = {0};
-        DI_Match match = di_match_from_string(identifier, match_idx, unit_idx, match_flags, preferred_dbgi_key, d_eval_cache->async_endt_us);
+        DI_Match match = di_match_from_string(identifier, match_idx, unit_idx, match_flags, preferred_dbgi_key, d_eval_cache->async_endt_us, 0);
         
         // rjf: dbgi key -> debug info ID
         //
@@ -2024,6 +2024,14 @@ d_init(void)
     d_user_state->last_ctrl_status_arena = arena_alloc();
     
     // rjf: set up caches
+    for(U64 idx = 0; idx < ArrayCount(d_user_state->tls_base_caches); idx += 1)
+    {
+      d_user_state->tls_base_caches[idx].arena = arena_alloc();
+    }
+    for(U64 idx = 0; idx < ArrayCount(d_user_state->platform_tls_caches); idx += 1)
+    {
+      d_user_state->platform_tls_caches[idx].arena = arena_alloc();
+    }
     for(U64 idx = 0; idx < ArrayCount(d_user_state->locals_caches); idx += 1)
     {
       d_user_state->locals_caches[idx].arena = arena_alloc();

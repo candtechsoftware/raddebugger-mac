@@ -293,7 +293,8 @@ struct RD_WindowState
   WM_Window os;
   R_Handle r;
   UI_State *ui;
-  F32 last_dpi;
+  F32 last_layout_scale;
+  F32 last_backing_scale;
   B32 window_temporarily_focused_ipc;
   B32 window_layout_reset;
   Rng2F32 last_window_rect;
@@ -427,6 +428,12 @@ struct RD_State
   SOCK_Endpoint ipc_sock_endpoint;
   UI_State *ui_stub;
   
+  // Last process removal observed by IPC; the sequence survives new launches.
+  U64 ipc_process_end_sequence;
+  U64 ipc_process_end_id;
+  U64 ipc_process_end_code;
+  B32 ipc_process_end_has_exit_code;
+
   // rjf: installation setting state
   B32 installed;
   
@@ -452,6 +459,8 @@ struct RD_State
   // rjf: unpacked settings (cached, because they need to be used
   // earlier than setting evaluation is legal in a frame)
   B32 alt_menu_bar_enabled;
+  B32 mac_window_decorations;
+  B32 mac_native_menu_bar;
   B32 use_default_stl_type_views;
   B32 use_default_ue_type_views;
   B32 auto_download_debug_info;
@@ -694,6 +703,7 @@ internal String8 rd_name_from_cfg(CFG_Node *cfg);
 internal String8 rd_label_from_cfg(CFG_Node *cfg);
 internal String8 rd_expr_from_cfg(CFG_Node *cfg);
 internal String8 rd_path_from_cfg(CFG_Node *cfg);
+internal DI_Key rd_dbgi_key_from_cfg(CFG_Node *cfg);
 internal D_Target rd_target_from_cfg(Arena *arena, CFG_Node *cfg);
 
 internal String8 rd_default_setting_from_names(String8 schema_name, String8 setting_name);
@@ -733,6 +743,7 @@ internal String8 rd_cmd_name_from_eval(E_Eval eval);
 internal U64 rd_eval_space_gen(E_Space space);
 internal B32 rd_eval_space_read(E_Space space, void *out, E_SpaceRangeInfo *out_range_info, Rng1U64 range);
 internal B32 rd_eval_space_write(E_Space space, void *in, Rng1U64 range);
+internal E_TLSVAddrResolution rd_tls_vaddr_from_platform_vaddr(E_Space space, U64 platform_tls_vaddr);
 
 //- rjf: asynchronous streamed reads -> hashes from spaces
 internal C_Key rd_key_from_eval_space_range(E_Space space, Rng1U64 range, B32 zero_terminated);

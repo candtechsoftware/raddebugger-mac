@@ -12,7 +12,12 @@ m2r_rdi_binary_section_from_macho_sections(Arena *arena, MACHO_Bin *bin)
 
     if(src->init_prot & 1) { dst->flags |= RDI_BinarySectionFlag_Read;    }
     if(src->init_prot & 2) { dst->flags |= RDI_BinarySectionFlag_Write;   }
-    if(src->init_prot & 4) { dst->flags |= RDI_BinarySectionFlag_Execute; }
+    // Mach-O __TEXT contains both code and read-only data. dSYM files can
+    // omit the segment protections, so consult the section attributes.
+    if(str8_match(src->segment_name, s("__TEXT"), 0)) {
+      dst->flags |= RDI_BinarySectionFlag_Read;
+      if(src->flags & (0x80000000u|0x400u)) { dst->flags |= RDI_BinarySectionFlag_Execute; }
+    } else if(src->init_prot & 4) { dst->flags |= RDI_BinarySectionFlag_Execute; }
 
     // dSYM image sections often have no file bytes but retain their VM ranges;
     // __DWARF is not part of the loaded image, even when it has VM addresses
