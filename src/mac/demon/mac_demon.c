@@ -3425,6 +3425,13 @@ dmn_ctrl_kill(DMN_CtrlCtx *ctx, DMN_Handle handle, U32 exit_code)
         mac_dmn_process_reply_pending_exception(process, 0);
         process->halt_expected = 0;
         process->is_running = 1;
+        // PT_KILL already resumed the tracee. Reap it before the next run
+        // attempts PT_CONTINUE on a dead task. The monitor may win this wait.
+        int status = 0;
+        if(mac_dmn_process_wait_for_exit(process->pid, &status))
+        {
+          mac_dmn_process_monitor_push_exit_event(process->pid, status);
+        }
         result = 1;
       }
       else if(errno == ESRCH)

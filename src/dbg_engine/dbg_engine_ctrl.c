@@ -2791,6 +2791,12 @@ d_unwind_arm64_prefix(D_Handle process, Rng1U64 function, MachO_UnwindInfoLookup
       }
       if(inst.mode != 2) {sp += inst.offset;}
     }
+    else if((word & 0x3bc00000) == 0x39000000 || (word & 0x3be00c00) == 0x38000000)
+    {
+      // STR (unsigned offset) and STUR name the address base as the
+      // destination in DASM. Neither writes back to that register.
+      continue;
+    }
     else
     {
       DASM_Inst decoded = dasm_inst_from_code(scratch.arena, Arch_arm64, function_start+off, str8((U8 *)&code[off/4], 4), DASM_Syntax_Intel);

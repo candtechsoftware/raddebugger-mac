@@ -14659,6 +14659,9 @@ rd_frame(void)
               rd_state->popup_desc = push_str8f(rd_state->popup_arena, "The debugger is still attached to %slive process%s.",
                                                 processes.count == 1 ? "a " : "",
                                                 processes.count == 1 ? ""   : "es");
+#if OS_MAC
+              rd_state->popup_desc = s("Exit stops local targets launched by RAD and detaches from other local processes.");
+#endif
               RD_Regs *regs = rd_regs_copy(rd_frame_arena(), rd_regs());
               regs->force_confirm = 1;
               rd_cmd_list_push_new(rd_state->popup_arena, &rd_state->popup_cmds, rd_cmd_kind_info_table[RD_CmdKind_Exit].string, regs);
@@ -14669,7 +14672,25 @@ rd_frame(void)
             {
               rd_cmd(RD_CmdKind_WriteUserData);
               rd_cmd(RD_CmdKind_WriteProjectData);
-              rd_state->quit = 1;
+#if OS_MAC
+              // Keep the Mach exception port alive until the controller has
+              // resolved any pending breakpoint and released each local task.
+              if(!rd_state->quit_pending_process_cleanup)
+              {
+                for EachIndex(idx, processes.count)
+                {
+                  D_Entity *process = processes.v[idx];
+                  if(process->handle.controller_kind == D_ControllerKind_Demon &&
+                     process->handle.server_id == D_ServerID_LocalHost)
+                  {
+                    // Only launched targets carry the launch configuration ID.
+                    rd_cmd(process->src_msg_id ? RD_CmdKind_Kill : RD_CmdKind_Detach, .process = process->handle);
+                    rd_state->quit_pending_process_cleanup = 1;
+                  }
+                }
+              }
+#endif
+              rd_state->quit = !rd_state->quit_pending_process_cleanup;
             }
           }break;
           
@@ -18988,7 +19009,18 @@ rd_frame(void)
         rd_state->ipc_process_end_id = evt->os_id;
         rd_state->ipc_process_end_code = evt->u64_code;
         rd_state->ipc_process_end_has_exit_code = (evt->cause == D_EventCause_Finished);
-        if(rd_state->quit_after_success)
+        if(rd_state->quit_pending_process_cleanup)
+        {
+          D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
+          B32 pending = 0;
+          for EachIndex(idx, processes.count)
+          {
+            D_Handle handle = processes.v[idx]->handle;
+            pending |= handle.controller_kind == D_ControllerKind_Demon && handle.server_id == D_ServerID_LocalHost;
+          }
+          rd_state->quit = !pending;
+        }
+        else if(rd_state->quit_after_success)
         {
           D_EntityArray processes = d_entity_array_from_kind(D_EntityKind_Process);
           if(evt->u64_code == 0 && processes.count == 0)
@@ -19002,6 +19034,11 @@ rd_frame(void)
         }break;
         case D_EventKind_Stopped:
         {
+          if(rd_state->quit_pending_process_cleanup && evt->cause == D_EventCause_Error)
+          {
+            rd_state->quit_pending_process_cleanup = 0;
+            log_user_error(s("Could not finish closing the debug session. Check the live processes and retry."));
+          }
           B32 need_refocus = (evt->cause != D_EventCause_InterruptedByHalt || !soft_halt_issued);
           D_Entity *thread = d_entity_from_handle(evt->entity);
           U64 vaddr = evt->rip_vaddr;

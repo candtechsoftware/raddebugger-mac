@@ -421,6 +421,7 @@ struct RD_State
   // rjf: basics
   Arena *arena;
   B32 quit;
+  B32 quit_pending_process_cleanup;
   B32 quit_after_success;
   B32 override_focus_on_stop;
   S32 frame_depth;
