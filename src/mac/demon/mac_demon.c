@@ -71,11 +71,7 @@ mac_dmn_process_monitor_thread__entry_point(void *p)
     if(event.filter == EVFILT_PROC && (event.fflags & NOTE_EXIT) != 0)
     {
       pid_t pid = (pid_t)event.ident;
-      int status = 0;
-      if(mac_dmn_process_wait_for_exit(pid, &status))
-      {
-        mac_dmn_process_monitor_push_exit_event(pid, status);
-      }
+      mac_dmn_process_wait_and_queue_exit(pid);
     }
   }
 }
@@ -136,10 +132,9 @@ mac_dmn_process_monitor_pop_exit_event(pid_t *pid_out, int *status_out)
   return result;
 }
 
-internal B32
-mac_dmn_process_wait_for_exit(pid_t pid, int *status_out)
+internal void
+mac_dmn_process_wait_and_queue_exit(pid_t pid)
 {
-  B32 result = 0;
   for(;;)
   {
     int status = 0;
@@ -156,14 +151,9 @@ mac_dmn_process_wait_for_exit(pid_t pid, int *status_out)
     {
       continue;
     }
-    if(status_out != 0)
-    {
-      *status_out = status;
-    }
-    result = 1;
+    mac_dmn_process_monitor_push_exit_event(pid, status);
     break;
   }
-  return result;
 }
 
 internal B32
@@ -187,21 +177,9 @@ mac_dmn_ctrl_consume_exit_status(Arena *arena, DMN_EventList *events, pid_t pid,
         reap_id = waitpid(pid, &reap_status, WNOHANG);
       }
       while(reap_id < 0 && errno == EINTR);
-    }
-    if(WIFEXITED(status))
-    {
-      mac_dmn_process_clear_thread_entities(arena, events, process_entity);
-      mac_dmn_process_clear_module_entities(arena, events, process_entity);
-      mac_dmn_push_event_exit_process(arena, events, process_entity, (U32)WEXITSTATUS(status));
-      mac_dmn_process_entity_release(process_entity);
-      result = 1;
-    }
-    else if(WIFSIGNALED(status))
-    {
-      mac_dmn_process_clear_thread_entities(arena, events, process_entity);
-      mac_dmn_process_clear_module_entities(arena, events, process_entity);
-      mac_dmn_push_event_exit_process(arena, events, process_entity, (U32)WTERMSIG(status));
-      mac_dmn_process_entity_release(process_entity);
+
+      U32 exit_code = WIFEXITED(status) ? (U32)WEXITSTATUS(status) : (U32)WTERMSIG(status);
+      mac_dmn_finish_process(arena, events, process_entity, exit_code, 0);
       result = 1;
     }
   }
@@ -2890,13 +2868,17 @@ mac_dmn_push_event_unload_module(Arena *arena, DMN_EventList *events, MAC_DMN_En
 }
 
 internal void
-mac_dmn_push_event_exit_process(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, U32 exit_code)
+mac_dmn_finish_process(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, U32 exit_code, B32 detached)
 {
+  mac_dmn_process_clear_thread_entities(arena, events, process_entity);
+  mac_dmn_process_clear_module_entities(arena, events, process_entity);
   DMN_Event *e = dmn_event_list_push(arena, events);
   e->kind = DMN_EventKind_ExitProcess;
   e->process = mac_dmn_handle_from_entity(process_entity);
   e->arch = process_entity->process.arch;
   e->code = exit_code;
+  e->process_detached = detached;
+  mac_dmn_process_entity_release(process_entity);
 }
 
 internal void
@@ -2909,11 +2891,7 @@ mac_dmn_push_detach_events(Arena *arena, DMN_EventList *events)
     {
       MAC_DMN_Process *process = &process_entity->process;
       mac_dmn_process_resume_suspended_threads(process);
-      mac_dmn_process_clear_thread_entities(arena, events, process_entity);
-      mac_dmn_process_clear_module_entities(arena, events, process_entity);
-      mac_dmn_push_event_exit_process(arena, events, process_entity, 0);
-      events->last->v.process_detached = 1;
-      mac_dmn_process_entity_release(process_entity);
+      mac_dmn_finish_process(arena, events, process_entity, 0, 1);
     }
   }
   MemoryZeroStruct(&mac_dmn_state->detach_processes);
@@ -3427,11 +3405,7 @@ dmn_ctrl_kill(DMN_CtrlCtx *ctx, DMN_Handle handle, U32 exit_code)
         process->is_running = 1;
         // PT_KILL already resumed the tracee. Reap it before the next run
         // attempts PT_CONTINUE on a dead task. The monitor may win this wait.
-        int status = 0;
-        if(mac_dmn_process_wait_for_exit(process->pid, &status))
-        {
-          mac_dmn_process_monitor_push_exit_event(process->pid, status);
-        }
+        mac_dmn_process_wait_and_queue_exit(process->pid);
         result = 1;
       }
       else if(errno == ESRCH)

@@ -12213,6 +12213,12 @@ rd_init(CmdLine *cmdln)
   scratch_end(scratch);
 }
 
+internal B32
+rd_process_needs_quit_cleanup(D_Handle handle)
+{
+  return handle.controller_kind == D_ControllerKind_Demon && handle.server_id == D_ServerID_LocalHost;
+}
+
 internal void
 rd_frame(void)
 {
@@ -14680,8 +14686,7 @@ rd_frame(void)
                 for EachIndex(idx, processes.count)
                 {
                   D_Entity *process = processes.v[idx];
-                  if(process->handle.controller_kind == D_ControllerKind_Demon &&
-                     process->handle.server_id == D_ServerID_LocalHost)
+                  if(rd_process_needs_quit_cleanup(process->handle))
                   {
                     // Only launched targets carry the launch configuration ID.
                     rd_cmd(process->src_msg_id ? RD_CmdKind_Kill : RD_CmdKind_Detach, .process = process->handle);
@@ -19015,8 +19020,7 @@ rd_frame(void)
           B32 pending = 0;
           for EachIndex(idx, processes.count)
           {
-            D_Handle handle = processes.v[idx]->handle;
-            pending |= handle.controller_kind == D_ControllerKind_Demon && handle.server_id == D_ServerID_LocalHost;
+            pending |= rd_process_needs_quit_cleanup(processes.v[idx]->handle);
           }
           rd_state->quit = !pending;
         }

@@ -227,7 +227,7 @@ internal void mac_dmn_process_monitor_thread__entry_point(void *p);
 internal void mac_dmn_process_monitor_register_pid(pid_t pid);
 internal void mac_dmn_process_monitor_push_exit_event(pid_t pid, int status);
 internal B32 mac_dmn_process_monitor_pop_exit_event(pid_t *pid_out, int *status_out);
-internal B32 mac_dmn_process_wait_for_exit(pid_t pid, int *status_out);
+internal void mac_dmn_process_wait_and_queue_exit(pid_t pid);
 internal B32 mac_dmn_ctrl_consume_exit_status(Arena *arena, DMN_EventList *events, pid_t pid, int status);
 internal B32 mac_dmn_ctrl_consume_monitor_exit_event(Arena *arena, DMN_EventList *events);
 internal MAC_DMN_Process *mac_dmn_process_from_handle(DMN_Handle handle);
@@ -321,7 +321,7 @@ internal void mac_dmn_push_event_exit_thread(Arena *arena, DMN_EventList *events
 internal void mac_dmn_push_event_load_module(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, MAC_DMN_Entity *module_entity);
 internal void mac_dmn_push_event_unload_module(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, MAC_DMN_Entity *module_entity);
 internal void mac_dmn_push_event_handshake_complete(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity);
-internal void mac_dmn_push_event_exit_process(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, U32 exit_code);
+internal void mac_dmn_finish_process(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, U32 exit_code, B32 detached);
 internal void mac_dmn_push_detach_events(Arena *arena, DMN_EventList *events);
 internal void mac_dmn_push_event_breakpoint(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, MAC_DMN_Entity *thread_entity, U64 instruction_pointer, U64 user_data);
 internal void mac_dmn_push_event_data_breakpoint(Arena *arena, DMN_EventList *events, MAC_DMN_Entity *process_entity, MAC_DMN_Entity *thread_entity, DMN_Trap *trap);

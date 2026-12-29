@@ -302,3 +302,55 @@ wm_event_list_push_new(Arena *arena, WM_EventList *evts, WM_EventKind kind)
   evt->kind = kind;
   return evt;
 }
+
+////////////////////////////////
+//~ Defaults for backends without native macOS window integration
+
+#if WM_STUB || !OS_MAC
+internal B32
+wm_window_should_draw_custom_title_bar_controls(WM_Window window)
+{
+  return 1;
+}
+
+internal F32
+wm_window_native_title_bar_left_padding(WM_Window window)
+{
+  return 0;
+}
+
+internal F32
+wm_layout_scale_from_window(WM_Window handle)
+{
+  F32 result = wm_dpi_from_window(handle)/96.f;
+  result = ClampBot(1.f/16.f, result);
+  return result;
+}
+
+internal F32
+wm_backing_scale_from_window(WM_Window handle)
+{
+  return 1.f;
+}
+
+internal void
+wm_set_main_menu(WM_MenuArray menu_array)
+{
+}
+
+internal B32
+wm_application_menu_bar_is_native(void)
+{
+  return 0;
+}
+
+internal void
+wm_set_preferred_window_decorations(B32 enabled)
+{
+}
+
+internal void
+wm_set_preferred_native_menu_bar(B32 enabled)
+{
+}
+#endif
